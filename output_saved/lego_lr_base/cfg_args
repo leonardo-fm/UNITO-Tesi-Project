@@ -1,0 +1,1 @@
+Namespace(data_device='cuda', depths='', eval=False, images='images', model_path='./output/a85e8ac3-a', resolution=-1, sh_degree=3, source_path='/home/gslo/gaussian-splatting/data/lego_lr', train_test_exp=False, white_background=False)
