@@ -1,0 +1,34 @@
+# File temporanei di sistema
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Log
+*.log
+
+# Directory di build e distribuzione Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+build/
+dist/
+*.egg-info/
+
+# File di configurazione locale
+*.env
+*.local
+.vscode/
+
+# Docker
+*.dockerfile
+docker-compose.override.yml
+docker-compose.local.yml
+
+# Jupyter notebook
+.ipynb_checkpoints/
+
+# Cartella dati da non versionare
+data/
