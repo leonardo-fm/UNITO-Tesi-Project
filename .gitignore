@@ -32,3 +32,5 @@ docker-compose.local.yml
 
 # Cartella dati da non versionare
 data/
+dataset/
+output/
