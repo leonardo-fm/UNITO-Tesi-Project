@@ -43,32 +43,60 @@ def stft_loss(sr_image, gt_image, n_fft=32, hop_length=16, window_size=32):
     window = torch.hann_window(window_size, device=sr_image.device).unsqueeze(0)  # 1D
     window2d = window.t() @ window  # outer product → finestra 2D
     
-    for c in range(C):
-        # estrai canale
-        sr_ch = sr_image[c:c+1]
-        gt_ch = gt_image[c:c+1]
-        
-        # unfold per ottenere patch
-        sr_patches = sr_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)  # (1, H_patch, W_patch, ws, ws)
-        gt_patches = gt_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)
-        
-        # dimensioni: (1, num_h, num_w, ws, ws) → (num_patches, ws, ws)
-        num_h, num_w = sr_patches.shape[1], sr_patches.shape[2]
-        sr_patches = sr_patches.contiguous().view(-1, window_size, window_size)
-        gt_patches = gt_patches.contiguous().view(-1, window_size, window_size)
-        
-        # applichiamo la finestra 2D
-        sr_patches = sr_patches * window2d
-        gt_patches = gt_patches * window2d
-        
-        # FFT 2D sulle patch
-        sr_fft = torch.fft.fft2(sr_patches)
-        gt_fft = torch.fft.fft2(gt_patches)
-        
-        # confronto modulo
-        sr_mag = torch.abs(sr_fft)
-        gt_mag = torch.abs(gt_fft)
-        loss += F.l1_loss(sr_mag, gt_mag)
+    # ------ un solo canale a caso
+    rand_channel = torch.randint(low=0, high=C, size=(1,)).item()
+    # estrai canale
+    sr_ch = sr_image[rand_channel:rand_channel+1]
+    gt_ch = gt_image[rand_channel:rand_channel+1]
+    
+    # unfold per ottenere patch
+    sr_patches = sr_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)  # (1, H_patch, W_patch, ws, ws)
+    gt_patches = gt_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)
+    
+    # dimensioni: (1, num_h, num_w, ws, ws) → (num_patches, ws, ws)
+    num_h, num_w = sr_patches.shape[1], sr_patches.shape[2]
+    sr_patches = sr_patches.contiguous().view(-1, window_size, window_size)
+    gt_patches = gt_patches.contiguous().view(-1, window_size, window_size)
+    
+    # applichiamo la finestra 2D
+    sr_patches = sr_patches * window2d
+    gt_patches = gt_patches * window2d
+    
+    # FFT 2D sulle patch
+    sr_fft = torch.fft.fft2(sr_patches)
+    gt_fft = torch.fft.fft2(gt_patches)
+    
+    # confronto modulo
+    sr_mag = torch.abs(sr_fft)
+    gt_mag = torch.abs(gt_fft)
+    loss += F.l1_loss(sr_mag, gt_mag)
+
+    #for c in range(C):
+    #    # estrai canale
+    #    sr_ch = sr_image[c:c+1]
+    #    gt_ch = gt_image[c:c+1]
+    #    
+    #    # unfold per ottenere patch
+    #    sr_patches = sr_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)  # (1, H_patch, W_patch, ws, ws)
+    #    gt_patches = gt_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)
+    #    
+    #    # dimensioni: (1, num_h, num_w, ws, ws) → (num_patches, ws, ws)
+    #    num_h, num_w = sr_patches.shape[1], sr_patches.shape[2]
+    #    sr_patches = sr_patches.contiguous().view(-1, window_size, window_size)
+    #    gt_patches = gt_patches.contiguous().view(-1, window_size, window_size)
+    #    
+    #    # applichiamo la finestra 2D
+    #    sr_patches = sr_patches * window2d
+    #    gt_patches = gt_patches * window2d
+    #    
+    #    # FFT 2D sulle patch
+    #    sr_fft = torch.fft.fft2(sr_patches)
+    #    gt_fft = torch.fft.fft2(gt_patches)
+    #    
+    #    # confronto modulo
+    #    sr_mag = torch.abs(sr_fft)
+    #    gt_mag = torch.abs(gt_fft)
+    #    loss += F.l1_loss(sr_mag, gt_mag)
     
     return loss / C
 
@@ -123,6 +151,38 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_loss_for_log = 0.0
     ema_Ll1depth_for_log = 0.0
 
+    # preprocessing iniziale prima del training ###################################
+    hr_images_cache = {}
+    view_loss_ema = {}
+    dataset_path = "data/mensola/images"  # cartella delle HR
+
+    # lr (800, 792)
+    # lrm (796, 798)
+    # hr (796, 797)
+    # mensola lr (452, 844)
+    # mensola (448, 822)
+    target_size = (448, 822)  # completamente a caso ma va bene
+
+    for img_name in os.listdir(dataset_path):
+        if not img_name.endswith((".png", ".jpg")):
+            continue
+        img_path = os.path.join(dataset_path, img_name)
+        img = Image.open(img_path).convert("RGB")
+        img = img.resize(target_size, Image.Resampling.BICUBIC)
+        img_tensor = transforms.ToTensor()(img).cuda()  # o .to(args.data_device)
+        
+        # salva l'immagine HR
+        hr_images_cache[img_name] = img_tensor
+        view_loss_ema[img_name] = 1
+    
+    # diamo un peso maggiore alle immagini errate e viceversa
+    global_loss_ema = 0.0
+    alpha_loss_ema = 0.1
+    w_min = 0.2
+    w_max = 4.0
+
+    ###################################
+
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
     for iteration in range(first_iter, opt.iterations + 1):
@@ -166,20 +226,20 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=1) # 4
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 
-        if viewpoint_cam.alpha_mask is not None:
-            alpha_mask = viewpoint_cam.alpha_mask.cuda()
-            image = image * alpha_mask
+        # if viewpoint_cam.alpha_mask is not None:
+        #     alpha_mask = viewpoint_cam.alpha_mask.cuda()
+        #     image = image * alpha_mask
         
-        #alpha_mask = render_pkg["alpha_mask"].cuda()
-        #image = image * alpha_mask
+        alpha_mask = render_pkg["alpha_mask"].cuda()
+        image = image * alpha_mask
 
         # Select lr
-        sr_image = image
-        sr_image = autoencoder(F.interpolate(image.unsqueeze(0), size=(200, 200), mode='bilinear', align_corners=False))
-        sr_image = autoencoder(image)
-        sr_image = bicubic_resize(F.interpolate(image.unsqueeze(0), size=(200, 200), mode='bilinear', align_corners=False), 4)
-        sr_image = F.interpolate(image.unsqueeze(0), size=(800, 800), mode='nearest')
-        sr_image = sr_image.squeeze(0)
+        #sr_image = image
+        #sr_image = autoencoder(F.interpolate(image.unsqueeze(0), size=(200, 200), mode='bilinear', align_corners=False))
+        #sr_image = autoencoder(image)
+        #sr_image = bicubic_resize(F.interpolate(image.unsqueeze(0), size=(200, 200), mode='bilinear', align_corners=False), 4)
+        #sr_image = F.interpolate(image.unsqueeze(0), size=(800, 800), mode='nearest')
+        #sr_image = sr_image.squeeze(0)
 
         # supponiamo sr_image sia un tensor (C, H, W) in [0,1]
         # assicuriamoci che non ci siano NaN/Inf
@@ -190,19 +250,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         # pil_img = Image.fromarray(img)
         # pil_img.save("output_saved/upscaled4.png")
 
-        # Select gt
-        target_h = sr_image.shape[1]
-        target_w = sr_image.shape[2]
-#
-        image_name = viewpoint_cam.image_name
-        hr_path = os.path.join("data/lego/images", image_name)
-        hr_image = Image.open(hr_path).convert("RGB")
-        hr_image = hr_image.resize((target_w, target_h), Image.Resampling.BICUBIC)        
-        gt_image = transforms.ToTensor()(hr_image).cuda()
-
         # Loss
-        # sr_image = image
+        sr_image = image
+
+        # Select gt
+        #target_h = sr_image.shape[1]
+        #target_w = sr_image.shape[2]
+        #image_name = viewpoint_cam.image_name
+        #hr_path = os.path.join("data/lego/images", image_name)
+        #hr_image = Image.open(hr_path).convert("RGB")
+        #hr_image = hr_image.resize((target_w, target_h), Image.Resampling.BICUBIC)        
+        #gt_image = transforms.ToTensor()(hr_image).cuda()
+        
+        gt_image = hr_images_cache[viewpoint_cam.image_name]
         # gt_image = viewpoint_cam.original_image.cuda()
+
         Ll1 = l1_loss(sr_image, gt_image)
         if FUSED_SSIM_AVAILABLE:
             ssim_value = fused_ssim(sr_image.unsqueeze(0), gt_image.unsqueeze(0))
@@ -226,6 +288,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             + opt.lambda_dssim * (1.0 - ssim_value)
             + lambda_stft * Lf
             + lambda_count * N_norm)
+
+        #prev = view_loss_ema.get(viewpoint_cam.image_name, base_loss.detach())
+        #view_loss_ema[viewpoint_cam.image_name] = (1 - alpha_loss_ema) * prev + alpha_loss_ema * base_loss.detach()
+        #global_loss_ema = (1 - alpha_loss_ema) * global_loss_ema + alpha_loss_ema * base_loss.detach()
+        #ratio = view_loss_ema[viewpoint_cam.image_name] / (global_loss_ema + 1e-8)
+        #w_view = torch.clamp(ratio, min=w_min, max=w_max)
+        #loss = w_view * base_loss
                 
         # Depth regularization
         Ll1depth_pure = 0.0
@@ -303,7 +372,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii)
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, max(0, min(iteration/(opt.densify_until_iter), 1)))
                 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()

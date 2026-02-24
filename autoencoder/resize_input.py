@@ -2,14 +2,14 @@ from PIL import Image
 import os
 
 # cartelle
-hr_dir_in = "data/lego/input"        # GT originali
-hr_dir_out = "data/lego_gt"          # GT normalizzate multiplo 16
-lr_dir_out = "data/lego_lrm/input"    # LR generate
+hr_dir_in = "data/frames"        # GT originali
+hr_dir_out = "data/mensola_gt"          # GT normalizzate multiplo 16
+lr_dir_out = "data/mensola_lr/input"    # LR generate
 
 os.makedirs(hr_dir_out, exist_ok=True)
 os.makedirs(lr_dir_out, exist_ok=True)
 
-scale_factor_lr = 2  # rapporto LR/HR
+scale_factor_lr = 4  # rapporto LR/HR
 multiple = 16        # multiplo desiderato
 
 print("Processing images...")
@@ -27,7 +27,7 @@ for filename in os.listdir(hr_dir_in):
 
         # genera LR correttamente scalata
         lr_w, lr_h = w_new // scale_factor_lr, h_new // scale_factor_lr
-        lr_img = hr_resized.resize((lr_w, lr_h), Image.BICUBIC)
+        lr_img = hr_resized.resize((lr_w, lr_h), Image.NEAREST)
         lr_img.save(os.path.join(lr_dir_out, filename))
 
         print(f"{filename}: HR {w_new}x{h_new}, LR {lr_w}x{lr_h}")

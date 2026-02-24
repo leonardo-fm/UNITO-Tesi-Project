@@ -466,7 +466,7 @@ class GaussianModel:
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii, lambda_count_norm=1, alpha_smooth=0.9):
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii, norm_iter, lambda_count_norm=1, alpha_smooth=0.9):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
@@ -474,7 +474,7 @@ class GaussianModel:
         self.densify_and_clone(grads, max_grad, extent, lambda_count_norm)
         self.densify_and_split(grads, max_grad, extent, lambda_count_norm)
 
-        self.adaptive_prune_mask(min_opacity, extent, max_screen_size, alpha_smooth)
+        self.adaptive_prune_mask(min_opacity, extent, max_screen_size, alpha_smooth, norm_iter)
         #self.base_prune_mask(min_opacity, extent, max_screen_size)
 
         tmp_radii = self.tmp_radii
@@ -490,7 +490,7 @@ class GaussianModel:
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
         self.prune_points(prune_mask)
 
-    def adaptive_prune_mask(self, min_opacity, extent, max_screen_size, alpha_smooth):
+    def adaptive_prune_mask(self, min_opacity, extent, max_screen_size, alpha_smooth, norm_iter):
         # --- calcolo soglie adattive ---
         scales = self.get_scaling
         opacities = self.get_opacity.squeeze()
@@ -508,8 +508,11 @@ class GaussianModel:
             self.smooth_median_opacity = alpha_smooth * self.smooth_median_opacity + (1-alpha_smooth) * median_opacity
 
         # definizione delle soglie dinamiche, 0.8 ad esempio, pruning più aggressivo sotto 80% della mediana
-        dynamic_scale_thresh = self.smooth_median_scale * 0.3 
-        dynamic_opacity_thresh = self.smooth_median_opacity * 0.3
+        start_val=0.8
+        end_val=0
+        interp = start_val + norm_iter * (end_val - start_val)
+        dynamic_scale_thresh = self.smooth_median_scale * interp
+        dynamic_opacity_thresh = self.smooth_median_opacity * interp
 
         # costruzione della maschera di pruning
         scales_mean = scales.mean(dim=1) # lo facciamo perchè opacity è [N] mentre scales è [N, 3], quindi prendiamo la media delle dimensioni e facciamo diventare [N]
