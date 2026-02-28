@@ -16,25 +16,7 @@ from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh
 
 import numpy as np
-
-def upscale_projmatrix(projmatrix, scale_factor):
-    # copia per non modificare l'originale
-    P = projmatrix.clone()
-    
-    # estrai fx, fy, cx, cy dalla matrice
-    fx = P[0,0]
-    fy = P[1,1]
-    cx = P[0,2]
-    cy = P[1,2]
-
-    # scala gli intrinseci
-    P[0,0] = fx * scale_factor
-    P[1,1] = fy * scale_factor
-    P[0,2] = cx * scale_factor
-    P[1,2] = cy * scale_factor
-
-    return P
-
+1
 def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, separate_sh = False, override_color = None, use_trained_exp=False, scale_factor=1):
     """
     Render the scene. 
@@ -62,7 +44,6 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         scale_modifier=scaling_modifier,
         viewmatrix=viewpoint_camera.world_view_transform,
         projmatrix=viewpoint_camera.full_proj_transform,
-        # projmatrix=upscale_projmatrix(viewpoint_camera.full_proj_transform, scale_factor),
         sh_degree=pc.active_sh_degree,
         campos=viewpoint_camera.camera_center,
         prefiltered=False,

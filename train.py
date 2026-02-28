@@ -29,10 +29,9 @@ from torchvision import transforms
 import random
 import math
 
-def stft_loss(sr_image, gt_image, n_fft=32, hop_length=16, window_size=32):
+def stft_loss(sr_image, gt_image, hop_length=16, window_size=32):
     """
     sr_image, gt_image: (C, H, W), valori in [0,1]
-    n_fft: numero di punti FFT
     hop_length: salto tra le finestre
     window_size: dimensione finestra quadrata
     """
@@ -71,33 +70,6 @@ def stft_loss(sr_image, gt_image, n_fft=32, hop_length=16, window_size=32):
     gt_mag = torch.abs(gt_fft)
     loss += F.l1_loss(sr_mag, gt_mag)
 
-    #for c in range(C):
-    #    # estrai canale
-    #    sr_ch = sr_image[c:c+1]
-    #    gt_ch = gt_image[c:c+1]
-    #    
-    #    # unfold per ottenere patch
-    #    sr_patches = sr_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)  # (1, H_patch, W_patch, ws, ws)
-    #    gt_patches = gt_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)
-    #    
-    #    # dimensioni: (1, num_h, num_w, ws, ws) → (num_patches, ws, ws)
-    #    num_h, num_w = sr_patches.shape[1], sr_patches.shape[2]
-    #    sr_patches = sr_patches.contiguous().view(-1, window_size, window_size)
-    #    gt_patches = gt_patches.contiguous().view(-1, window_size, window_size)
-    #    
-    #    # applichiamo la finestra 2D
-    #    sr_patches = sr_patches * window2d
-    #    gt_patches = gt_patches * window2d
-    #    
-    #    # FFT 2D sulle patch
-    #    sr_fft = torch.fft.fft2(sr_patches)
-    #    gt_fft = torch.fft.fft2(gt_patches)
-    #    
-    #    # confronto modulo
-    #    sr_mag = torch.abs(sr_fft)
-    #    gt_mag = torch.abs(gt_fft)
-    #    loss += F.l1_loss(sr_mag, gt_mag)
-    
     return loss / C
 
 try:
@@ -151,37 +123,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_loss_for_log = 0.0
     ema_Ll1depth_for_log = 0.0
 
-    # preprocessing iniziale prima del training ###################################
-    hr_images_cache = {}
-    view_loss_ema = {}
-    dataset_path = "data/mensola/images"  # cartella delle HR
-
-    # lr (800, 792)
-    # lrm (796, 798)
-    # hr (796, 797)
-    # mensola lr (452, 844)
-    # mensola (448, 822)
-    target_size = (448, 822)  # completamente a caso ma va bene
-
-    for img_name in os.listdir(dataset_path):
-        if not img_name.endswith((".png", ".jpg")):
-            continue
-        img_path = os.path.join(dataset_path, img_name)
-        img = Image.open(img_path).convert("RGB")
-        img = img.resize(target_size, Image.Resampling.BICUBIC)
-        img_tensor = transforms.ToTensor()(img).cuda()  # o .to(args.data_device)
+    USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
+    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    if (USE_CUSTOM_MODEL):
+        # preprocessing iniziale prima del training
+        hr_images_cache = {}
+        dataset_path = "data/bicycle_lr/gt_images"  # cartella delle HR
         
-        # salva l'immagine HR
-        hr_images_cache[img_name] = img_tensor
-        view_loss_ema[img_name] = 1
-    
-    # diamo un peso maggiore alle immagini errate e viceversa
-    global_loss_ema = 0.0
-    alpha_loss_ema = 0.1
-    w_min = 0.2
-    w_max = 4.0
+        h = viewpoint_stack[0].image_height * scale_factor
+        w = viewpoint_stack[0].image_width * scale_factor
+        target_size = (w, h)
+        
+        for img_name in os.listdir(dataset_path):
+            if not img_name.endswith((".png", ".jpg", ".JPG")):
+                continue
+            img_path = os.path.join(dataset_path, img_name)
+            img = Image.open(img_path).convert("RGB")
+            img = img.resize(target_size, Image.Resampling.BICUBIC)
+            img_tensor = transforms.ToTensor()(img)
 
-    ###################################
+            # salva l'immagine HR
+            hr_images_cache[img_name] = img_tensor
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -223,47 +185,23 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         bg = torch.rand((3), device="cuda") if opt.random_background else background
 
-        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=1) # 4
+        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 
-        # if viewpoint_cam.alpha_mask is not None:
-        #     alpha_mask = viewpoint_cam.alpha_mask.cuda()
-        #     image = image * alpha_mask
-        
-        alpha_mask = render_pkg["alpha_mask"].cuda()
-        image = image * alpha_mask
-
-        # Select lr
-        #sr_image = image
-        #sr_image = autoencoder(F.interpolate(image.unsqueeze(0), size=(200, 200), mode='bilinear', align_corners=False))
-        #sr_image = autoencoder(image)
-        #sr_image = bicubic_resize(F.interpolate(image.unsqueeze(0), size=(200, 200), mode='bilinear', align_corners=False), 4)
-        #sr_image = F.interpolate(image.unsqueeze(0), size=(800, 800), mode='nearest')
-        #sr_image = sr_image.squeeze(0)
-
-        # supponiamo sr_image sia un tensor (C, H, W) in [0,1]
-        # assicuriamoci che non ci siano NaN/Inf
-        # sr_image = torch.clamp(sr_image, 0.0, 1.0)
-        # sr_image[torch.isnan(sr_image)] = 0
-        # sr_image[torch.isinf(sr_image)] = 0
-        # img = (sr_image * 255).byte().permute(1, 2, 0).cpu().numpy()
-        # pil_img = Image.fromarray(img)
-        # pil_img.save("output_saved/upscaled4.png")
+        if (USE_CUSTOM_MODEL):
+            alpha_mask = render_pkg["alpha_mask"].cuda()
+            image = image * alpha_mask
+        else:
+            if viewpoint_cam.alpha_mask is not None:
+                alpha_mask = viewpoint_cam.alpha_mask.cuda()
+                image = image * alpha_mask
 
         # Loss
         sr_image = image
-
-        # Select gt
-        #target_h = sr_image.shape[1]
-        #target_w = sr_image.shape[2]
-        #image_name = viewpoint_cam.image_name
-        #hr_path = os.path.join("data/lego/images", image_name)
-        #hr_image = Image.open(hr_path).convert("RGB")
-        #hr_image = hr_image.resize((target_w, target_h), Image.Resampling.BICUBIC)        
-        #gt_image = transforms.ToTensor()(hr_image).cuda()
-        
-        gt_image = hr_images_cache[viewpoint_cam.image_name]
-        # gt_image = viewpoint_cam.original_image.cuda()
+        if (USE_CUSTOM_MODEL):
+            gt_image = hr_images_cache[viewpoint_cam.image_name].cuda()
+        else:
+            gt_image = viewpoint_cam.original_image.cuda()
 
         Ll1 = l1_loss(sr_image, gt_image)
         if FUSED_SSIM_AVAILABLE:
@@ -271,30 +209,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         else:
             ssim_value = ssim(sr_image, gt_image)
 
-        # nuovo termine Fourier
-        Lf = stft_loss(sr_image, gt_image)
-        lambda_stft = getattr(opt, "lambda_stft", 0.1)
-        lambda_stft = 0.1
+        if (USE_CUSTOM_MODEL):
+            # nuovo termine Fourier
+            Lf = stft_loss(sr_image, gt_image)
+            lambda_stft = getattr(opt, "lambda_stft", 0.1)
+            lambda_stft = 0.1
 
-        # numero gaussiane
-        N = gaussians.get_xyz.shape[0]
-        N_ref = 135000  # ad esempio con 3DGS normale
-        N_norm = N / N_ref
-        lambda_count = getattr(opt, "lambda_count", 0.1)
-        lambda_count = 0
-
-        # Loss function
-        loss = ((1.0 - opt.lambda_dssim) * Ll1 
-            + opt.lambda_dssim * (1.0 - ssim_value)
-            + lambda_stft * Lf
-            + lambda_count * N_norm)
-
-        #prev = view_loss_ema.get(viewpoint_cam.image_name, base_loss.detach())
-        #view_loss_ema[viewpoint_cam.image_name] = (1 - alpha_loss_ema) * prev + alpha_loss_ema * base_loss.detach()
-        #global_loss_ema = (1 - alpha_loss_ema) * global_loss_ema + alpha_loss_ema * base_loss.detach()
-        #ratio = view_loss_ema[viewpoint_cam.image_name] / (global_loss_ema + 1e-8)
-        #w_view = torch.clamp(ratio, min=w_min, max=w_max)
-        #loss = w_view * base_loss
+            # Loss function
+            loss = ((1.0 - opt.lambda_dssim) * Ll1 
+                + opt.lambda_dssim * (1.0 - ssim_value)
+                + lambda_stft * Lf)
+        else:
+            # Loss function
+            loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
                 
         # Depth regularization
         Ll1depth_pure = 0.0
@@ -339,31 +266,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
-            # --- Modifica della densificazione ---
-            #if iteration < opt.densify_until_iter:
-            #    # Keep track of max radii in image-space for pruning
-            #    gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
-            #    gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
-#
-            #    if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
-            #        # Modulo che regola la soglia di densificazione in base alla penalizzazione
-            #        # più alto lambda_count_norm -> più difficile aggiungere gaussiane
-            #        lambda_count_norm = min(1.0, lambda_count * N_norm)  # normalizza tra 0 e 1 #### QUI VIENE COLLEGATO ####
-            #        effective_grad_threshold = opt.densify_grad_threshold * (1.0 + lambda_count_norm)  # soglia più alta = meno densificazione
-#
-            #        size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-            #        gaussians.densify_and_prune(
-            #            max_grad=effective_grad_threshold,
-            #            min_opacity=0.005,
-            #            extent=scene.cameras_extent,
-            #            max_screen_size=size_threshold,
-            #            radii=radii,
-            #            lambda_count_norm=lambda_count_norm
-            #        )
-#
-            #    if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
-            #        gaussians.reset_opacity()
-
             # Densification
             if iteration < opt.densify_until_iter:
                 # Keep track of max radii in image-space for pruning
@@ -372,7 +274,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, max(0, min(iteration/(opt.densify_until_iter), 1)))
+                    norm_iter = max(0, min(iteration/(opt.densify_until_iter), 1))
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, norm_iter, USE_CUSTOM_MODEL)
                 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
@@ -388,10 +291,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 else:
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
-
-            #if iteration % 1 == 0:
-            #optimizer_autoencoder.step()
-            #optimizer_autoencoder.zero_grad(set_to_none=True)
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
@@ -467,6 +366,7 @@ if __name__ == "__main__":
     # Set up command line argument parser
     parser = ArgumentParser(description="Training script parameters")
     lp = ModelParams(parser)
+
     op = OptimizationParams(parser)
     pp = PipelineParams(parser)
     parser.add_argument('--ip', type=str, default="127.0.0.1")
@@ -481,7 +381,7 @@ if __name__ == "__main__":
     parser.add_argument("--start_checkpoint", type=str, default = None)
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
-    
+
     print("Optimizing " + args.model_path)
 
     # Initialize system state (RNG)

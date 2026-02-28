@@ -2,19 +2,19 @@ from PIL import Image
 import os
 
 # cartelle
-hr_dir_in = "data/frames"        # GT originali
-hr_dir_out = "data/mensola_gt"          # GT normalizzate multiplo 16
-lr_dir_out = "data/mensola_lr/input"    # LR generate
+hr_dir_in =     "data/bicycle/images_8/images"              # GT originali
+hr_dir_out =    "data/bicycle"              # GT normalizzate multiplo 16
+lr_dir_out =    "data/bicycle_lr/input"     # LR generate
 
 os.makedirs(hr_dir_out, exist_ok=True)
 os.makedirs(lr_dir_out, exist_ok=True)
 
-scale_factor_lr = 4  # rapporto LR/HR
+scale_factor_lr = 2  # rapporto LR/HR
 multiple = 16        # multiplo desiderato
 
 print("Processing images...")
 for filename in os.listdir(hr_dir_in):
-    if filename.endswith((".png", ".jpg", ".jpeg")):
+    if filename.endswith((".png", ".jpg", ".jpeg", ".JPG")):
         hr_path = os.path.join(hr_dir_in, filename)
         hr_img = Image.open(hr_path)
 
