@@ -458,7 +458,8 @@ class GaussianModel:
         self.densify_and_split(grads, max_grad, extent)
 
         if (USE_CUSTOM_MODEL):
-            self.adaptive_prune_mask(min_opacity, extent, max_screen_size, alpha_smooth, norm_iter)
+            self.base_prune_mask(min_opacity, extent, max_screen_size)
+            #self.adaptive_prune_mask(min_opacity, extent, max_screen_size, alpha_smooth, norm_iter)
         else:
             self.base_prune_mask(min_opacity, extent, max_screen_size)
 
@@ -493,7 +494,7 @@ class GaussianModel:
             self.smooth_median_opacity = alpha_smooth * self.smooth_median_opacity + (1-alpha_smooth) * median_opacity
 
         # definizione delle soglie dinamiche, 0.8 ad esempio, pruning più aggressivo sotto 80% della mediana
-        start_val=0.8
+        start_val=0.3
         end_val=0.1
         interp = start_val + norm_iter * (end_val - start_val)
         dynamic_scale_thresh = self.smooth_median_scale * interp

@@ -36,8 +36,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
 
     raster_settings = GaussianRasterizationSettings(
-        image_height=int(viewpoint_camera.image_height) * scale_factor,
-        image_width=int(viewpoint_camera.image_width) * scale_factor,
+        image_height=int(viewpoint_camera.image_height / scale_factor),
+        image_width=int(viewpoint_camera.image_width / scale_factor),
         tanfovx=tanfovx,
         tanfovy=tanfovy,
         bg=bg_color,
@@ -124,8 +124,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,
-        "depth" : depth_image,
-        "alpha_mask": (rendered_image.sum(dim=0) > 0).float()  # esempio semplice
+        "depth" : depth_image
         }
     
     return out
