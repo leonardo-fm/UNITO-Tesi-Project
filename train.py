@@ -126,7 +126,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     start_wait_opacity_reset = False
     iter_after_reset_opacity = opt.wait_untill_reset_opacity
-    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 1 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -171,9 +171,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
         
-        image = image.unsqueeze(0)
-        image = F.interpolate(image, size=viewpoint_cam.original_image.shape[-2:], mode='bicubic', align_corners=False)
-        image = image.squeeze(0)
+        # image = image.unsqueeze(0)
+        # image = F.interpolate(image, size=viewpoint_cam.original_image.shape[-2:], mode='bicubic', align_corners=False)
+        # image = image.squeeze(0)
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -183,7 +183,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         sr_image = image
         gt_image = viewpoint_cam.original_image.cuda()
 
-        Ll1 = l1_loss(sr_image, gt_image)
+        if (USE_CUSTOM_MODEL):
+            mask = torch.rand(viewpoint_cam.original_image.shape[-2:]) < 0.05
+            mask = mask.unsqueeze(0).expand(viewpoint_cam.original_image.shape[0], -1, -1)
+            Ll1 = l1_loss(sr_image[mask], gt_image[mask])
+        else:
+            Ll1 = l1_loss(sr_image, gt_image)
+        
         if FUSED_SSIM_AVAILABLE:
             ssim_value = fused_ssim(sr_image.unsqueeze(0), gt_image.unsqueeze(0))
         else:
@@ -191,24 +197,25 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         if (USE_CUSTOM_MODEL):
             # nuovo termine Fourier
-            Lf = stft_loss(sr_image, gt_image)
-            #lambda_stft = getattr(opt, "lambda_stft", 0.1)
-            lambda_stft = 0
+            # Lf = stft_loss(sr_image, gt_image)
+            # lambda_stft = getattr(opt, "lambda_stft", 0.1)
+            # lambda_stft = 0
 
             # penalizzazione covarianza
-            log_scales = gaussians.get_scaling
-            real_scales = torch.exp(log_scales)
+            # log_scales = gaussians.get_scaling
+            # real_scales = torch.exp(log_scales)
 
-            lambda_cov = getattr(opt, "lambda_cov", 0.1)
+            # lambda_cov = getattr(opt, "lambda_cov", 0.1)
+            # lambda_cov = 0
 
             # penalizzazione semplice L2 sulle scale
-            Lcov = (real_scales ** 2).mean()
+            # Lcov = (real_scales ** 2).mean()
 
             # Loss function
             loss = ((1.0 - opt.lambda_dssim) * Ll1 
-                + opt.lambda_dssim * (1.0 - ssim_value)
-                + lambda_stft * Lf
-                + lambda_cov * Lcov)
+                + opt.lambda_dssim * (1.0 - ssim_value))
+                #+ lambda_stft * Lf
+                #+ lambda_cov * Lcov)
         else:
             # Loss function
             loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
