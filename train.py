@@ -28,49 +28,7 @@ import torch.nn.functional as F
 from torchvision import transforms
 import random
 import math
-
-def stft_loss(sr_image, gt_image, hop_length=16, window_size=32):
-    """
-    sr_image, gt_image: (C, H, W), valori in [0,1]
-    hop_length: salto tra le finestre
-    window_size: dimensione finestra quadrata
-    """
-    C, H, W = sr_image.shape
-    loss = 0.0
-    
-    # creiamo una finestra rettangolare 2D (Hamming)
-    window = torch.hann_window(window_size, device=sr_image.device).unsqueeze(0)  # 1D
-    window2d = window.t() @ window  # outer product → finestra 2D
-    
-    # ------ un solo canale a caso
-    rand_channel = torch.randint(low=0, high=C, size=(1,)).item()
-    # estrai canale
-    sr_ch = sr_image[rand_channel:rand_channel+1]
-    gt_ch = gt_image[rand_channel:rand_channel+1]
-    
-    # unfold per ottenere patch
-    sr_patches = sr_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)  # (1, H_patch, W_patch, ws, ws)
-    gt_patches = gt_ch.unfold(1, window_size, hop_length).unfold(2, window_size, hop_length)
-    
-    # dimensioni: (1, num_h, num_w, ws, ws) → (num_patches, ws, ws)
-    num_h, num_w = sr_patches.shape[1], sr_patches.shape[2]
-    sr_patches = sr_patches.contiguous().view(-1, window_size, window_size)
-    gt_patches = gt_patches.contiguous().view(-1, window_size, window_size)
-    
-    # applichiamo la finestra 2D
-    sr_patches = sr_patches * window2d
-    gt_patches = gt_patches * window2d
-    
-    # FFT 2D sulle patch
-    sr_fft = torch.fft.fft2(sr_patches)
-    gt_fft = torch.fft.fft2(gt_patches)
-    
-    # confronto modulo
-    sr_mag = torch.abs(sr_fft)
-    gt_mag = torch.abs(gt_fft)
-    loss += F.l1_loss(sr_mag, gt_mag)
-
-    return loss / C
+import numpy as np
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -124,9 +82,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_Ll1depth_for_log = 0.0
 
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    start_wait_opacity_reset = False
-    iter_after_reset_opacity = opt.wait_untill_reset_opacity
-    scale_factor = 1 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 8 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -170,10 +126,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
-        
-        # image = image.unsqueeze(0)
-        # image = F.interpolate(image, size=viewpoint_cam.original_image.shape[-2:], mode='bicubic', align_corners=False)
-        # image = image.squeeze(0)
+
+        image = image.unsqueeze(0)
+        image = F.interpolate(image, size=viewpoint_cam.original_image.shape[-2:], mode='bicubic', align_corners=False)
+        image = image.squeeze(0)
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -195,30 +151,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         else:
             ssim_value = ssim(sr_image, gt_image)
 
-        if (USE_CUSTOM_MODEL):
-            # nuovo termine Fourier
-            # Lf = stft_loss(sr_image, gt_image)
-            # lambda_stft = getattr(opt, "lambda_stft", 0.1)
-            # lambda_stft = 0
-
-            # penalizzazione covarianza
-            # log_scales = gaussians.get_scaling
-            # real_scales = torch.exp(log_scales)
-
-            # lambda_cov = getattr(opt, "lambda_cov", 0.1)
-            # lambda_cov = 0
-
-            # penalizzazione semplice L2 sulle scale
-            # Lcov = (real_scales ** 2).mean()
-
-            # Loss function
-            loss = ((1.0 - opt.lambda_dssim) * Ll1 
-                + opt.lambda_dssim * (1.0 - ssim_value))
-                #+ lambda_stft * Lf
-                #+ lambda_cov * Lcov)
-        else:
-            # Loss function
-            loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+        # Loss function
+        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
                 
         # Depth regularization
         Ll1depth_pure = 0.0
@@ -244,7 +178,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
             ema_psnr_for_log = 10 * torch.log10(1**2 / F.mse_loss(sr_image, gt_image))
 
-
             if iteration % 10 == 0:
                 postfix_dict = {
                     "Loss": f"{ema_loss_for_log:.5f}",
@@ -262,6 +195,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
+                ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
+                generate_rotation_video(gaussians, scene, pipe, bg, scale_factor=scale_factor)
+                sys.exit(0)
 
             # Densification
             if iteration < opt.densify_until_iter:
@@ -274,14 +210,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
                     norm_iter = max(0, min(iteration/(opt.densify_until_iter), 1))
                     gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, norm_iter, USE_CUSTOM_MODEL)
-
-                    #if start_wait_opacity_reset:
-                    #    iter_after_reset_opacity -= opt.densification_interval
-                    #    if iter_after_reset_opacity <= 0 and start_wait_opacity_reset:
-                    #        start_wait_opacity_reset = False
-                    #        iter_after_reset_opacity = opt.wait_untill_reset_opacity
-                    #else:
-                    #    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, norm_iter, USE_CUSTOM_MODEL)
 
                 if reset_opacity:
                     gaussians.reset_opacity()
@@ -302,10 +230,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
-
-def split_prob_lin(i, max_iter=7000, gamma=4):
-    t = min(max(i / max_iter, 0.0), 1.0)
-    return t ** gamma
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -368,6 +292,68 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
             tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         torch.cuda.empty_cache()
+
+class SimpleCamera:
+    def __init__(self, resolution=(512,512), colmap_id=0, R=None, T=None,
+                 FoVx=1.0, FoVy=1.0, depth_params=None,
+                 image=None, invdepthmap=None,
+                 image_name="frame", uid=0, data_device="cpu",
+                 train_test_exp=True, is_test_dataset=False, is_test_view=False):
+        self.resolution = resolution
+        self.colmap_id = colmap_id
+        self.R = np.eye(3) if R is None else np.array(R)
+        self.T = np.zeros(3) if T is None else np.array(T)
+        self.FoVx = FoVx
+        self.FoVy = FoVy
+        self.depth_params = depth_params
+        self.image = image
+        self.invdepthmap = invdepthmap
+        self.image_name = image_name
+        self.uid = uid
+        self.data_device = data_device
+        self.train_test_exp = train_test_exp
+        self.is_test_dataset = is_test_dataset
+        self.is_test_view = is_test_view
+        self.position = np.zeros(3)
+        self.target = np.zeros(3)
+
+    def look_at(self, target):
+        self.target = np.array(target)
+
+def generate_rotation_video(gaussians, scene, pipe, bg, scale_factor=1.0, radius=1.0, height=0.0, fps=30):    
+    print("Generating video")
+    frames = []
+    test_cameras = scene.getTrainCameras()
+    skip = 0
+
+    for camera in test_cameras:
+        skip += 1
+        if skip % 13 != 0:
+            continue
+
+        # Render della scena
+        render_np = render(camera, gaussians, pipe, bg, scale_factor=scale_factor)
+        raw_image = render_np["render"]
+
+        raw_image = raw_image.unsqueeze(0)
+        raw_image = F.interpolate(raw_image, size=camera.original_image.shape[-2:], mode='bicubic', align_corners=False)
+        raw_image = raw_image.squeeze(0)
+
+        # ora dovrebbe essere [C,H,W], fai permute
+        raw_image = raw_image.permute(1,2,0).detach().cpu().numpy()  # [H,W,C]
+        raw_image = (raw_image * 255).clip(0,255).astype('uint8')
+        img = Image.fromarray(raw_image)
+        frames.append(img)
+    
+    # Salva il video MP4 usando PIL
+    frames[0].save(
+        "output_saved/model.gif",
+        save_all=True,
+        append_images=frames[1:],
+        duration=1000,
+        loop=1
+    )
+    print(f"Video salvato")
 
 if __name__ == "__main__":
     # Set up command line argument parser
