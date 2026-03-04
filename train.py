@@ -29,6 +29,7 @@ from torchvision import transforms
 import random
 import math
 import numpy as np
+from autoencoder import cnn_model
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -82,7 +83,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_Ll1depth_for_log = 0.0
 
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 8 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    model = cnn_model.CNN_HR_Residual_SR(scale_factor=scale_factor).cuda()
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -127,9 +129,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 
-        image = image.unsqueeze(0)
-        image = F.interpolate(image, size=viewpoint_cam.original_image.shape[-2:], mode='bicubic', align_corners=False)
+        image = model(image.unsqueeze(0)) # (1, C, H, W)
+        image = F.interpolate(image, size=viewpoint_cam.original_image.shape[-2:], mode='bilinear', align_corners=False)
         image = image.squeeze(0)
+
+        # image = image.unsqueeze(0)
+        # image = F.interpolate(image, size=viewpoint_cam.original_image.shape[-2:], mode='bicubic', align_corners=False)
+        # image = image.squeeze(0)
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -196,7 +202,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
-                generate_rotation_video(gaussians, scene, pipe, bg, scale_factor=scale_factor)
+                generate_rotation_video(gaussians, scene, pipe, bg, model, scale_factor=scale_factor)
                 sys.exit(0)
 
             # Densification
@@ -320,7 +326,7 @@ class SimpleCamera:
     def look_at(self, target):
         self.target = np.array(target)
 
-def generate_rotation_video(gaussians, scene, pipe, bg, scale_factor=1.0, radius=1.0, height=0.0, fps=30):    
+def generate_rotation_video(gaussians, scene, pipe, bg, model, scale_factor=1.0, radius=1.0, height=0.0, fps=30):    
     print("Generating video")
     frames = []
     test_cameras = scene.getTrainCameras()
@@ -333,16 +339,20 @@ def generate_rotation_video(gaussians, scene, pipe, bg, scale_factor=1.0, radius
 
         # Render della scena
         render_np = render(camera, gaussians, pipe, bg, scale_factor=scale_factor)
-        raw_image = render_np["render"]
+        image = render_np["render"]
 
-        raw_image = raw_image.unsqueeze(0)
-        raw_image = F.interpolate(raw_image, size=camera.original_image.shape[-2:], mode='bicubic', align_corners=False)
-        raw_image = raw_image.squeeze(0)
+        image = model(image.unsqueeze(0))
+        image = F.interpolate(image, size=camera.original_image.shape[-2:], mode='bilinear', align_corners=False)
+        image = image.squeeze(0)
+
+        # raw_image = raw_image.unsqueeze(0)
+        # raw_image = F.interpolate(raw_image, size=camera.original_image.shape[-2:], mode='bicubic', align_corners=False)
+        # raw_image = raw_image.squeeze(0)
 
         # ora dovrebbe essere [C,H,W], fai permute
-        raw_image = raw_image.permute(1,2,0).detach().cpu().numpy()  # [H,W,C]
-        raw_image = (raw_image * 255).clip(0,255).astype('uint8')
-        img = Image.fromarray(raw_image)
+        image = image.permute(1,2,0).detach().cpu().numpy()  # [H,W,C]
+        image = (image * 255).clip(0,255).astype('uint8')
+        img = Image.fromarray(image)
         frames.append(img)
     
     # Salva il video MP4 usando PIL
