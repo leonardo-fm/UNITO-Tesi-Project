@@ -116,11 +116,37 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         exposure = pc.get_exposure_from_name(viewpoint_camera.image_name)
         rendered_image = torch.matmul(rendered_image.permute(1, 2, 0), exposure[:3, :3]).permute(2, 0, 1) + exposure[:3, 3,   None, None]
 
+    # ============================================ #
+    # points 3D in shape [N, 3]
+    points_world = pc.get_xyz
+
+    # 1. Trasformazione in viewspace (spazio della camera)
+    # viewmatrix: [4,4], punti omogenei
+    points_h = torch.cat([points_world, torch.ones(points_world.shape[0], 1, device=points_world.device)], dim=1)  # [N,4]
+    points_camera = (viewpoint_camera.world_view_transform @ points_h.T).T  # [N,4]
+
+    # 2. Proiezione nello spazio normalizzato
+    points_proj = (viewpoint_camera.full_proj_transform @ points_camera.T).T  # [N,4]
+    points_ndc = points_proj[:, :3] / points_proj[:, 3:4]  # divide by w -> [N,3], x,y,z in [-1,1]
+
+    # 3. Conversione in pixel
+    H = raster_settings.image_height
+    W = raster_settings.image_width
+    x_pix = ((points_ndc[:,0] + 1) * 0.5 * (W - 1)).round().long()
+    y_pix = ((1 - (points_ndc[:,1] + 1) * 0.5) * (H - 1)).round().long()  # inverto y se origine in alto a sinistra
+    x_pix = torch.clamp(x_pix, 0, W-1)
+    y_pix = torch.clamp(y_pix, 0, H-1)
+
+    # opzionale: salvarli come screenspace_points
+    custom_screenspace_points = torch.stack([x_pix.float(), y_pix.float(), points_ndc[:,2]], dim=1)  # [N,3]
+    # ============================================ #
+
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     # They will be excluded from value updates used in the splitting criteria.
     rendered_image = rendered_image.clamp(0, 1)
     out = {
         "render": rendered_image,
+        "custom_viewspace_points": custom_screenspace_points,
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,

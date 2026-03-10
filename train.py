@@ -84,8 +84,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
-    model = cnn_model.ProgressiveCNN_HR_SR(in_channels=4, scale_factor=scale_factor, kernel_size=7, final_size=viewpoint_stack[0].original_image.shape[-2:]).cuda()
-    residual_threshold = 0.8
+    model = cnn_model.ProgressiveCNN_HR_SR(in_channels=4, scale_factor=scale_factor, final_size=viewpoint_stack[0].original_image.shape[-2:]).cuda()
+    residual_threshold = 0.6
+    depth_scale = 0.2 # 1 non contntiamo depth, 0 contiamo solo depth
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -216,8 +217,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    candidates = compute_gaussian_candidates(result_cnn["residuals_map"], render_pkg, gaussians) if USE_CUSTOM_MODEL else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, candidates, residual_threshold, USE_CUSTOM_MODEL)
+                    gaussians_residual = compute_gaussian_residual(result_cnn["residuals_map"], render_pkg, gaussians, depth_scale=depth_scale) if USE_CUSTOM_MODEL else None
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
 
                 if reset_opacity:
                     gaussians.reset_opacity()
@@ -373,50 +374,67 @@ def generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL,
     )
     print(f"Video salvato")
 
-def compute_gaussian_candidates(residuals_map, render_out, gaussians):
-    """
-    residuals_map: [1, H_hr, W_hr] la mappa dei residui ad alta risoluzione
-    render_out: dizionario restituito da render(), contiene:
-        - "viewspace_points": [N_pixels, 3] coordinate 3D
-        - "visibility_filter": [N_vis, 2] indici dei pixel visibili
-        - "radii": [H_lr, W_lr] radii delle gaussiane
-        - "depth": [H_lr, W_lr] depth reale per pixel
-    """
+def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_scale=1):
     device = residuals_map.device
     H_hr, W_hr = residuals_map.shape[1:]
-    H_lr, W_lr = render_out["depth"].shape[1:]  # usiamo depth per dimensione render
+    H_lr, W_lr = render_out["depth"].shape[1:]
 
-    # Step 1: ridimensiona residuals_map alla risoluzione LR del render
-    residuals_lr = F.interpolate(residuals_map.unsqueeze(0), size=(H_lr, W_lr), mode='bilinear', align_corners=False)
-    residuals_lr = residuals_lr.squeeze(0)  # [1, H_lr, W_lr]
+    # ridimensionamento residui HR -> LR mantenendo batch
+    residuals_lr = F.interpolate(residuals_map.unsqueeze(0), size=(H_lr, W_lr), mode="bilinear", align_corners=False).squeeze(0)
 
-    # Step 2: prendi solo i pixel visibili
+    # normalizzazione lungo le dimensioni spaziali
+    residuals_min = residuals_lr.amin(dim=(1, 2), keepdim=True)
+    residuals_max = residuals_lr.amax(dim=(1, 2), keepdim=True)
+    residuals_norm = (residuals_lr - residuals_min) / (residuals_max - residuals_min + 1e-8)
+
+    # normalizzazione depth mantenendo batch
+    depth_full = render_out["depth"]
+    depth_min = depth_full.amin(dim=(1, 2), keepdim=True)
+    depth_max = depth_full.amax(dim=(1, 2), keepdim=True)
+    depth_norm = (depth_full - depth_min) / (depth_max - depth_min + 1e-8)
+
+    # combinazione residual + depth mantenendo batch
+    res_map = (depth_scale * residuals_norm) + ((1 - depth_scale) * (1 - depth_norm))
+    res_map_min = res_map.amin(dim=(1, 2), keepdim=True)
+    res_map_max = res_map.amax(dim=(1, 2), keepdim=True)
+    res_map_norm = (res_map - res_map_min) / (res_map_max - res_map_min + 1e-8)
+
+    # gaussiane visibili
     visible_gaussians = render_out["visibility_filter"].squeeze(1)
 
-    # Step 3: estrai residuali e punti 3D corrispondenti
-    points_view = render_out["viewspace_points"][visible_gaussians]   # [N_vis, 3]
-
+    # coordinate viewspace dei pixel visibili
+    points_view = render_out["custom_viewspace_points"][visible_gaussians]
     x = points_view[:, 0]
     y = points_view[:, 1]
-    depth = points_view[:, 2]
 
-    H_lr, W_lr = residuals_lr.shape[1:]
-
-    # conversione a coordinate di pixel
     x_pix = torch.clamp(x.round().long(), 0, W_lr - 1)
     y_pix = torch.clamp(y.round().long(), 0, H_lr - 1)
 
-    # campionamento residuo per gaussiana
-    residuals_gauss = residuals_lr[0, y_pix, x_pix]   # [N_vis]
+    # residuo per le gaussiane visibili, prendendo il primo batch [0, :, :]
+    residuals_vis = res_map_norm[0, y_pix, x_pix]
+    residuals_vis_min = residuals_vis.min()
+    residuals_vis_max = residuals_vis.max()
+    residuals_vis_norm = (residuals_vis - residuals_vis_min) / (residuals_vis_max - residuals_vis_min + 1e-8)
 
-    # punti 3D delle gaussiane candidate
-    points3D = gaussians.get_xyz[visible_gaussians]          # [N_vis, 3]
+    # numero totale di gaussiane
+    N = gaussians.get_xyz.shape[0]
 
-    # Step 4: costruisci array [N_vis, 4] con x,y,z,residuo
-    candidates = torch.cat([points3D, residuals_gauss.unsqueeze(1)], dim=1)
-    # candidates: [N_vis, 4] -> (x, y, z, residuo)
-    candidates = torch.cat([candidates, visible_gaussians.unsqueeze(1)], dim=1)  # [N_vis, 5] -> (x,y,z,r,id)
-    return candidates
+    # inizializza residui a zero per tutte le gaussiane
+    residuals_all = torch.zeros(N, device=device)
+
+    # assegna i residui solo alle gaussiane visibili
+    residuals_all[visible_gaussians] = residuals_vis_norm
+
+    # punti 3D di tutte le gaussiane
+    points3D = gaussians.get_xyz
+
+    # indice della gaussiana
+    ids = torch.arange(N, device=device)
+
+    # tensore finale: (x, y, z, residuo, id)
+    gaussians_residual = torch.cat([points3D, residuals_all.unsqueeze(1), ids.unsqueeze(1)], dim=1)
+
+    return gaussians_residual
 
 def compute_color_gradient(image):
     """

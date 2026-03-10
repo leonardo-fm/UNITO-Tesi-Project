@@ -407,14 +407,20 @@ class GaussianModel:
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
+    def densify_and_split(self, grads, grad_threshold, scene_extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL, N=2):
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
         padded_grad[:grads.shape[0]] = grads.squeeze()
         selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
-        selected_pts_mask = torch.logical_and(selected_pts_mask,
-                                            torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
+        if USE_CUSTOM_MODEL:
+            # residuo della cnn
+            residuals_norm = gaussians_residual[:, 3]
+            rand_vals = torch.rand_like(residuals_norm)
+            prob_mask = rand_vals < residuals_norm
+            selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
+            
+        selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
 
         stds = self.get_scaling[selected_pts_mask].repeat(N,1)
         means =torch.zeros((stds.size(0), 3),device="cuda")
@@ -433,11 +439,17 @@ class GaussianModel:
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
 
-    def densify_and_clone(self, grads, grad_threshold, scene_extent):
+    def densify_and_clone(self, grads, grad_threshold, scene_extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL):
         # Extract points that satisfy the gradient condition
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
-        selected_pts_mask = torch.logical_and(selected_pts_mask,
-                                            torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
+        if USE_CUSTOM_MODEL:
+            # residuo della cnn
+            residuals_norm = gaussians_residual[:, 3]
+            rand_vals = torch.rand_like(residuals_norm)
+            prob_mask = rand_vals < residuals_norm
+            selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
+
+        selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
     
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
@@ -450,17 +462,28 @@ class GaussianModel:
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii, candidates, residual_threshold, USE_CUSTOM_MODEL):
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
         self.tmp_radii = radii
-        if USE_CUSTOM_MODEL:
-            self.densify_and_clone_custom(grads, max_grad, extent, candidates, residual_threshold)
-            self.densify_and_split_custom(grads, max_grad, extent, candidates, residual_threshold)
-        else:
-            self.densify_and_clone(grads, max_grad, extent)
-            self.densify_and_split(grads, max_grad, extent)
+        self.densify_and_clone(grads, max_grad, extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
+        
+        if  USE_CUSTOM_MODEL:
+            # riallineare i tensori dopo la clone
+            n_gauss = self.get_xyz.shape[0]
+            n_res = gaussians_residual.shape[0]
+            if n_res > n_gauss:
+                gaussians_residual = gaussians_residual[:n_gauss]
+            elif n_res < n_gauss:
+                pad = torch.zeros(
+                    (n_gauss - n_res, gaussians_residual.shape[1]),
+                    device=gaussians_residual.device,
+                    dtype=gaussians_residual.dtype
+                )
+                gaussians_residual = torch.cat([gaussians_residual, pad], dim=0)
+        
+        self.densify_and_split(grads, max_grad, extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
 
         self.base_prune_mask(min_opacity, extent, max_screen_size)
 
@@ -480,68 +503,3 @@ class GaussianModel:
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
-
-    def densify_and_split_custom(self, grads, grad_threshold, scene_extent, candidates, residual_threshold, N=2):
-        selected_pts_mask = candidates[:, 3] >= residual_threshold
-        if selected_pts_mask.sum() == 0:
-            #print("0 candidates survived split")
-            return
-
-        selected_candidates = candidates[selected_pts_mask]
-        selected_indices = selected_candidates[:, 4].long()
-
-        selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling[selected_indices], dim=1).values > self.percent_dense*scene_extent)
-        # aggiorniamo gli indici dei selezionati
-        selected_candidates = candidates[selected_pts_mask]
-        selected_indices = selected_candidates[:, 4].long()
-
-        global_mask = torch.zeros(self._xyz.shape[0], device="cuda", dtype=torch.bool)
-
-        # N: numero di duplicazioni per lo split
-        stds = self.get_scaling[selected_indices].repeat(N, 1)
-        means = torch.zeros((stds.size(0), 3), device="cuda")
-        samples = torch.normal(mean=means, std=stds)
-
-        rots = build_rotation(self._rotation[selected_indices]).repeat(N, 1, 1)
-        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self._xyz[selected_indices].repeat(N, 1)
-
-        new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_indices].repeat(N, 1) / (0.8 * N))
-        new_rotation = self._rotation[selected_indices].repeat(N, 1)
-        new_features_dc = self._features_dc[selected_indices].repeat(N, 1, 1)
-        new_features_rest = self._features_rest[selected_indices].repeat(N, 1, 1)
-        new_opacity = self._opacity[selected_indices].repeat(N, 1)
-        new_tmp_radii = self.tmp_radii[selected_indices].repeat(N)
-
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii)
-
-        # non devo più utilizzare un subset ma tutti per fare pruning
-        global_mask[selected_indices] = True  # impostiamo a true le gaussiane padre
-
-        # aggiungiamo i nuovi putni
-        prune_filter = torch.cat((global_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
-        self.prune_points(prune_filter)
-
-    def densify_and_clone_custom(self, grads, grad_threshold, scene_extent, candidates, residual_threshold):
-        selected_pts_mask = candidates[:, 3] >= residual_threshold
-        if selected_pts_mask.sum() == 0:
-            #print("0 candidates survived clone")
-            return
-
-        selected_candidates = candidates[selected_pts_mask]
-        selected_indices = selected_candidates[:, 4].long()
-        
-        selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling[selected_indices], dim=1).values > self.percent_dense*scene_extent)
-        # aggiorniamo gli indici dei selezionati
-        selected_candidates = candidates[selected_pts_mask]
-        selected_indices = selected_candidates[:, 4].long()
-
-        new_xyz = selected_candidates[:, :3] # prendiamo solo coordinate
-        new_features_dc = self._features_dc[selected_indices]
-        new_features_rest = self._features_rest[selected_indices]
-        new_opacities = self._opacity[selected_indices]
-        new_scaling = self._scaling[selected_indices]
-        new_rotation = self._rotation[selected_indices]
-
-        new_tmp_radii = self.tmp_radii[selected_indices]
-
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
