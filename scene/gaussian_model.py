@@ -417,7 +417,7 @@ class GaussianModel:
             # residuo della cnn
             residuals_norm = gaussians_residual[:, 3]
             rand_vals = torch.rand_like(residuals_norm)
-            prob_mask = rand_vals < residuals_norm
+            prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals 
             selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
             
         selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
@@ -446,7 +446,7 @@ class GaussianModel:
             # residuo della cnn
             residuals_norm = gaussians_residual[:, 3]
             rand_vals = torch.rand_like(residuals_norm)
-            prob_mask = rand_vals < residuals_norm
+            prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals
             selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
 
         selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)

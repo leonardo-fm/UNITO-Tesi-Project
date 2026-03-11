@@ -85,8 +85,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     model = cnn_model.ProgressiveCNN_HR_SR(in_channels=4, scale_factor=scale_factor, final_size=viewpoint_stack[0].original_image.shape[-2:]).cuda()
-    residual_threshold = 0.6
-    depth_scale = 0.2 # 1 non contntiamo depth, 0 contiamo solo depth
+    residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
+    depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
+    print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}")
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -217,7 +218,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians_residual = compute_gaussian_residual(result_cnn["residuals_map"], render_pkg, gaussians, depth_scale=depth_scale) if USE_CUSTOM_MODEL else None
+                    gaussians_residual = compute_gaussian_residual(result_cnn["residuals_map"], render_pkg, gaussians, depth_balance=depth_balance) if USE_CUSTOM_MODEL else None
                     gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
 
                 if reset_opacity:
@@ -374,7 +375,7 @@ def generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL,
     )
     print(f"Video salvato")
 
-def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_scale=1):
+def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balance=0.5):
     device = residuals_map.device
     H_hr, W_hr = residuals_map.shape[1:]
     H_lr, W_lr = render_out["depth"].shape[1:]
@@ -394,7 +395,7 @@ def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_scale=
     depth_norm = (depth_full - depth_min) / (depth_max - depth_min + 1e-8)
 
     # combinazione residual + depth mantenendo batch
-    res_map = (depth_scale * residuals_norm) + ((1 - depth_scale) * (1 - depth_norm))
+    res_map = (depth_balance * residuals_norm) + ((1 - depth_balance) * depth_norm)
     res_map_min = res_map.amin(dim=(1, 2), keepdim=True)
     res_map_max = res_map.amax(dim=(1, 2), keepdim=True)
     res_map_norm = (res_map - res_map_min) / (res_map_max - res_map_min + 1e-8)
