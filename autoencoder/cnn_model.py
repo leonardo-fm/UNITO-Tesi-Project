@@ -16,6 +16,21 @@ class ResidualBlock(nn.Module):
         out = self.conv2(out)
         return out + residual
 
+class PSFLayer(nn.Module):
+    def __init__(self, channels=3, kernel_size=7):
+        super().__init__()
+        self.channels = channels
+        self.kernel_size = kernel_size
+        kernel = torch.zeros(channels, 1, kernel_size, kernel_size)
+        center = kernel_size // 2
+        kernel[:, 0, center, center] = 1.0
+        self.kernel = nn.Parameter(kernel)
+
+    def forward(self, x):
+        k = self.kernel / (self.kernel.sum(dim=(2,3), keepdim=True) + 1e-8)
+        padding = self.kernel_size // 2
+        return F.conv2d(x, k, padding=padding, groups=self.channels)
+
 class CNN_HR_Residual_SR(nn.Module):
     def __init__(self, in_channels=3, out_channels=3, num_features=64, num_blocks=5, scale_factor=1, final_size=(1920, 1080)):
         super().__init__()
@@ -61,6 +76,9 @@ class ProgressiveCNN_HR_SR(nn.Module):
             for _ in range(steps)
         ])
 
+        # blocco PSF
+        self.psf = PSFLayer(channels=out_channels, kernel_size=kernel_size)
+
         # tail produce i canali dell'immagine
         self.tail = nn.Conv2d(num_features, out_channels, kernel_size=kernel_size, padding=1)
 
@@ -90,6 +108,8 @@ class ProgressiveCNN_HR_SR(nn.Module):
 
             # output di questo step
             x_up = x_up_rgb + res_up
+            # PSF
+            # x_up = self.psf(x_up)
 
             # aggiorniamo feat per il prossimo step (riinterpolato)
             feat = F.interpolate(feat, size=new_size, mode='bilinear', align_corners=False)

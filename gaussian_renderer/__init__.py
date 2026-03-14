@@ -90,7 +90,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
     # Rasterize visible Gaussians to image, obtain their radii (on screen). 
     if separate_sh:
-        rendered_image, radii, depth_image = rasterizer(
+        rendered_image, radii, means2D, depth_image = rasterizer(
             means3D = means3D,
             means2D = means2D,
             dc = dc,
@@ -101,7 +101,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             rotations = rotations,
             cov3D_precomp = cov3D_precomp)
     else:
-        rendered_image, radii, depth_image = rasterizer(
+        rendered_image, radii, means2D, depth_image = rasterizer(
             means3D = means3D,
             means2D = means2D,
             shs = shs,
@@ -111,46 +111,112 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             rotations = rotations,
             cov3D_precomp = cov3D_precomp)
         
-    # Apply exposure to rendered image (training only)
-    if use_trained_exp:
-        exposure = pc.get_exposure_from_name(viewpoint_camera.image_name)
-        rendered_image = torch.matmul(rendered_image.permute(1, 2, 0), exposure[:3, :3]).permute(2, 0, 1) + exposure[:3, 3,   None, None]
-
     # ============================================ #
+    # per generare la view point space necessaria al calcolo del residuo
     # points 3D in shape [N, 3]
     points_world = pc.get_xyz
 
     # 1. Trasformazione in viewspace (spazio della camera)
     # viewmatrix: [4,4], punti omogenei
-    points_h = torch.cat([points_world, torch.ones(points_world.shape[0], 1, device=points_world.device)], dim=1)  # [N,4]
-    points_camera = (viewpoint_camera.world_view_transform @ points_h.T).T  # [N,4]
+    points_h = torch.cat([points_world, torch.ones(points_world.shape[0], 1, device="cuda")], dim=1)  # [N,4]
+    points_camera = points_h @ raster_settings.viewmatrix # [N,4]
 
     # 2. Proiezione nello spazio normalizzato
-    points_proj = (viewpoint_camera.full_proj_transform @ points_camera.T).T  # [N,4]
-    points_ndc = points_proj[:, :3] / points_proj[:, 3:4]  # divide by w -> [N,3], x,y,z in [-1,1]
+    points_proj = points_camera @ raster_settings.projmatrix
+    w = points_proj[:,3:4]
+    points_ndc = points_proj[:,:3] / w
+
+    # filtro definitivo x/y/z in NDC
+    mask_ndc = (points_ndc[:,0] >= -1) & (points_ndc[:,0] <= 1) & \
+               (points_ndc[:,1] >= -1) & (points_ndc[:,1] <= 1) & \
+               (points_ndc[:,2] >= -1) & (points_ndc[:,2] <= 1)
+    
+    points_ndc = torch.where(mask_ndc.unsqueeze(1), points_ndc, torch.tensor(float('nan'), device=points_ndc.device))
 
     # 3. Conversione in pixel
     H = raster_settings.image_height
     W = raster_settings.image_width
-    x_pix = ((points_ndc[:,0] + 1) * 0.5 * (W - 1)).round().long()
-    y_pix = ((1 - (points_ndc[:,1] + 1) * 0.5) * (H - 1)).round().long()  # inverto y se origine in alto a sinistra
-    x_pix = torch.clamp(x_pix, 0, W-1)
-    y_pix = torch.clamp(y_pix, 0, H-1)
 
-    # opzionale: salvarli come screenspace_points
+    x_pix = (points_ndc[:,0] + 1) * 0.5 * W
+    y_pix = (1 - (points_ndc[:,1] + 1) * 0.5) * H
+
     custom_screenspace_points = torch.stack([x_pix.float(), y_pix.float(), points_ndc[:,2]], dim=1)  # [N,3]
     # ============================================ #
+
+    # Apply exposure to rendered image (training only)
+    if use_trained_exp:
+        exposure = pc.get_exposure_from_name(viewpoint_camera.image_name)
+        rendered_image = torch.matmul(rendered_image.permute(1, 2, 0), exposure[:3, :3]).permute(2, 0, 1) + exposure[:3, 3,   None, None]
 
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     # They will be excluded from value updates used in the splitting criteria.
     rendered_image = rendered_image.clamp(0, 1)
+
+    # ============================================ #
+    coords_3d = custom_screenspace_points  # [N,3]
+    H, W = raster_settings.image_height, raster_settings.image_width
+    device = coords_3d.device
+
+    # Pixel in cui cade ogni gaussiana
+    x_pix = torch.clamp(coords_3d[:, 0].round().long(), 0, W - 1)
+    y_pix = torch.clamp(coords_3d[:, 1].round().long(), 0, H - 1)
+
+    # Creiamo mappa 2D dei punti medi per pixel
+    pixel_map = torch.zeros((H, W, 2), device=device)
+    count_map = torch.zeros((H, W, 1), device=device)
+
+    # Accumula coordinate e contatore per pixel
+    pixel_map.index_put_(
+        (y_pix, x_pix),
+        coords_3d[:, :2],
+        accumulate=True
+    )
+    count_map.index_put_(
+        (y_pix, x_pix),
+        torch.ones((coords_3d.shape[0], 1), device=device),
+        accumulate=True
+    )
+
+    # Media per pixel
+    pixel_map = pixel_map / torch.clamp(count_map, min=1.0)
+
+    # Calcolo gradiente finito usando torch.roll
+    dx = torch.roll(pixel_map[:, :, 0], shifts=-1, dims=1) - torch.roll(pixel_map[:, :, 0], shifts=1, dims=1)
+    dy = torch.roll(pixel_map[:, :, 1], shifts=-1, dims=0) - torch.roll(pixel_map[:, :, 1], shifts=1, dims=0)
+
+    # Tangente ortogonale al gradiente
+    tangent_map = torch.stack([-dy, dx], dim=-1)  # [H,W,2]
+    tangent_map = tangent_map / (torch.norm(tangent_map, dim=-1, keepdim=True) + 1e-8)
+
+    # Assegna a ogni gaussiana la tangente del pixel corrispondente
+    tangent_new = tangent_map[y_pix, x_pix]  # [N,2]
+    tangent_new = torch.cat([tangent_new, torch.zeros((coords_3d.shape[0],1), device=device)], dim=1)  # [N,3]
+
+    # Normalizzazione e blending
+    tangent_new = tangent_new / (torch.norm(tangent_new, dim=1, keepdim=True) + 1e-8)
+    alpha = 0.1
+    pc._tangent = (1-alpha) * pc._tangent + alpha * tangent_new
+    pc._tangent = pc._tangent / (torch.norm(pc._tangent, dim=1, keepdim=True) + 1e-8)
+    # ============================================ #
+
     out = {
         "render": rendered_image,
         "custom_viewspace_points": custom_screenspace_points,
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,
-        "depth" : depth_image
+        "depth": depth_image
         }
-    
+
     return out
+
+def stats(obj):
+    min_val = obj.min()
+    max_val = obj.max()
+    mean_val = obj.mean()
+    var_val = obj.var()
+
+    print(f"{str(obj)} stats - min:", min_val.item(),
+        "max:", max_val.item(),
+        "mean:", mean_val.item(),
+        "var:", var_val.item())

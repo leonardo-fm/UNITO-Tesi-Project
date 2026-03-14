@@ -30,6 +30,7 @@ import random
 import math
 import numpy as np
 from autoencoder import cnn_model
+import matplotlib.pyplot as plt
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -84,7 +85,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
-    model = cnn_model.ProgressiveCNN_HR_SR(in_channels=4, scale_factor=scale_factor, final_size=viewpoint_stack[0].original_image.shape[-2:]).cuda()
+    original_size = viewpoint_stack[0].original_image.shape[-2:]
+    model = cnn_model.ProgressiveCNN_HR_SR(in_channels=4, num_features=8, num_blocks=2, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
     print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}")
@@ -196,9 +198,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            # if iteration % 500 == 0:
-            #     generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
-            #     sys.exit(0)
+            if iteration % 200 == 0:
+                #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+                save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
+                #generate_tangent_field(render_pkg["custom_viewspace_points"], gaussians, render_pkg["render"], vector_scale=0.1)
+                sys.exit(0)
 
             # Log and save
             training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
@@ -206,7 +210,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
-                generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+                generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False)
                 sys.exit(0)
 
             # Densification
@@ -375,6 +379,75 @@ def generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL,
     )
     print(f"Video salvato")
 
+def save_pixel_debug(custom_screenspace_points, image, sample_step=1):
+    H, W = image.shape[-2:]
+    
+    points = custom_screenspace_points[::sample_step].cpu().detach()
+    x = points[:,0].numpy()
+    y = points[:,1].numpy()
+    z = points[:,2].numpy()  # usa z per la tonalità
+
+    print(custom_screenspace_points)
+    print("pixel x range #####", np.nanmin(x), np.nanmax(x))
+    print("pixel y range #####", np.nanmin(y), np.nanmax(y))
+    print(np.sum(~np.isnan(x)))
+
+    mask = (x >= 0) & (x < W) & (y >= 0) & (y < H)
+    x = x[mask]
+    y = y[mask]
+    z = z[mask]
+
+    # normalizza z tra 0 e 1 per usarlo come intensità
+    # normalizza z invertendo l’ordine
+    z_norm = 1.0 - (z - np.nanmin(z)) / (np.nanmax(z) - np.nanmin(z) + 1e-8)
+    colors = np.stack([z_norm, np.zeros_like(z_norm), np.zeros_like(z_norm)], axis=1)
+
+    img_disp = image.cpu().permute(1,2,0).numpy()
+
+    plt.figure(figsize=(10,10))
+    plt.imshow(img_disp)
+    plt.scatter(x, y, s=1, c=colors)
+    plt.axis('off')
+    plt.tight_layout()
+    plt.savefig("output_saved/debug.png", dpi=300)
+    plt.close()
+
+def generate_tangent_field(viewspace_points, gaussians, image, sample_step=1, vector_scale=1.0):
+    H, W = image.shape[-2:]
+
+    # Coordinate e tangenti
+    points = viewspace_points[::sample_step].cpu().detach()
+    t = gaussians._tangent[::sample_step].cpu().detach()
+    
+    x_pix = points[:, 0]
+    y_pix = points[:, 1]
+
+    # Maschera per punti validi dentro l'immagine
+    mask = (x_pix >= 0) & (x_pix < W) & (y_pix >= 0) & (y_pix < H)
+    points = points[mask]
+    t = t[mask]
+
+    print(f"{W}x{H}")
+    stats(points[0])
+    stats(points[1])
+    stats(points[2])
+    
+    x = points[:, 0]
+    y = points[:, 1]
+    tx = t[:, 0]
+    ty = t[:, 1]
+
+    plt.figure(figsize=(10,10))
+    img_disp = image.cpu().permute(1,2,0).numpy()
+    plt.imshow(img_disp)
+    
+    factor = 1.0
+    plt.quiver(x, y, -tx*factor, ty*factor, color='red', angles='xy', scale_units='xy', scale=vector_scale)
+    plt.axis('off')
+    plt.tight_layout()
+    plt.savefig("output_saved/tangent.png", dpi=300)
+    plt.close()
+
 def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balance=0.5):
     device = residuals_map.device
     H_hr, W_hr = residuals_map.shape[1:]
@@ -464,6 +537,17 @@ def compute_color_gradient(image):
     # combinazione dei tre canali in un singolo gradiente (media)
     grad_combined = torch.mean(torch.stack(grads, dim=0), dim=0)
     return grad_combined  # (B,1,H,W)
+
+def stats(obj):
+    min_val = obj.min()
+    max_val = obj.max()
+    mean_val = obj.mean()
+    var_val = obj.var()
+
+    print(f"{str(obj)} stats - min:", min_val.item(),
+        "max:", max_val.item(),
+        "mean:", mean_val.item(),
+        "var:", var_val.item())
 
 if __name__ == "__main__":
     # Set up command line argument parser
