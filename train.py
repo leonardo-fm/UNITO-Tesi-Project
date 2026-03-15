@@ -198,11 +198,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            if iteration % 200 == 0:
-                #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
-                save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
-                #generate_tangent_field(render_pkg["custom_viewspace_points"], gaussians, render_pkg["render"], vector_scale=0.1)
-                sys.exit(0)
+            #if iteration % 900 == 0:
+            #    #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+            #    #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
+            #    sys.exit(0)
 
             # Log and save
             training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
@@ -211,6 +210,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 scene.save(iteration)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False)
+                generate_tangent_field(render_pkg["custom_viewspace_points"], gaussians, render_pkg["render"], sample_step=10, vector_scale=0.25)
                 sys.exit(0)
 
             # Densification
@@ -427,11 +427,6 @@ def generate_tangent_field(viewspace_points, gaussians, image, sample_step=1, ve
     points = points[mask]
     t = t[mask]
 
-    print(f"{W}x{H}")
-    stats(points[0])
-    stats(points[1])
-    stats(points[2])
-    
     x = points[:, 0]
     y = points[:, 1]
     tx = t[:, 0]

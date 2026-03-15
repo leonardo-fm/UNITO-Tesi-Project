@@ -203,6 +203,7 @@ int CudaRasterizer::Rasterizer::forward(
 	const float* background,
 	const int width, int height,
 	const float* means3D,
+	float* means2D, // aggiunta io
 	const float* shs,
 	const float* colors_precomp,
 	const float* opacities,
@@ -336,6 +337,12 @@ int CudaRasterizer::Rasterizer::forward(
 		out_color,
 		geomState.depths,
 		depth), debug)
+
+	cudaMemcpy( 				 // Cose mie
+		means2D,                 // buffer che arriva da PyTorch
+		geomState.means2D,       // buffer interno del rasterizer
+		P * 2 * sizeof(float),
+		cudaMemcpyDeviceToDevice);
 
 	return num_rendered;
 }
