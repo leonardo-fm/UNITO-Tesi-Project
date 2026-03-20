@@ -18,7 +18,7 @@ from utils.sh_utils import eval_sh
 
 import numpy as np
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, separate_sh = False, override_color = None, use_trained_exp=False, scale_factor=1):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, USE_CUSTOM_MODEL, scaling_modifier = 1.0, separate_sh = False, override_color = None, use_trained_exp=False, scale_factor=1):
     """
     Render the scene. 
     
@@ -111,21 +111,20 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             scales = scales,
             rotations = rotations,
             cov3D_precomp = cov3D_precomp)
-    
-    # ============================================ #
-    # per generare la view point space necessaria al calcolo del residuo
-    # points 3D in shape [N, 3]
 
-    H = raster_settings.image_height
-    W = raster_settings.image_width
+    if USE_CUSTOM_MODEL:
+        # ============================================ #
+        # per generare la view point space necessaria al calcolo del residuo
+        # points 3D in shape [N, 3]
+        C, H, W = rendered_image.shape
 
-    x = means2D[:, 0].clamp(0, W-1)
-    y = means2D[:, 1].clamp(0, H-1)
+        x_pix = means2D[:, 0].clamp(0, W-1)
+        y_pix = means2D[:, 1].clamp(0, H-1)
 
-    points_world = pc.get_xyz
+        points_world = pc.get_xyz
 
-    custom_screenspace_points = torch.stack([x, y, points_world[:,2]], dim=1)  # [N,3]
-    # ============================================ #
+        custom_screenspace_points = torch.stack([x_pix, y_pix, points_world[:,2]], dim=1)  # [N,3]
+        # ============================================ #
 
     # Apply exposure to rendered image (training only)
     if use_trained_exp:
@@ -136,9 +135,98 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     # They will be excluded from value updates used in the splitting criteria.
     rendered_image = rendered_image.clamp(0, 1)
 
+    if USE_CUSTOM_MODEL:
+        # ============================================ #
+        #### PRIMA PARTE: GENERARE TANGENTI AL GRADIENTE PER OGNI PIXEL ####   
+        # Assicuriamoci che l'immagine abbia dimensione [1,C,H,W]
+        img = rendered_image.unsqueeze(0).float()  # [1,3,H,W] se RGB
+
+        # Calcolo della luminanza
+        luminance = 0.2126 * img[:,0:1,...] + 0.7152 * img[:,1:2,...] + 0.0722 * img[:,2:3,...]  # [1,1,H,W]
+
+        # Kernel convoluzionali per derivata finita 8-neighbors più equilibrati su x e y
+        kernel_dx = torch.tensor([[-1,0,1],[-2,0,2],[-1,0,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
+        kernel_dy = torch.tensor([[-1,-2,-1],[0,0,0],[1,2,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
+
+        # Convolviamo ciascun canale separatamente
+        grad_x = F.conv2d(luminance, kernel_dx, padding=1)  # [1,1,H,W]
+        grad_y = F.conv2d(luminance, kernel_dy, padding=1)  # [1,1,H,W]
+
+        # Media ponderata sui canali senza annullare i segni
+        grad_x = torch.sign(grad_x) * grad_x.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
+        grad_y = torch.sign(grad_y) * grad_y.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
+
+        # Tangente ortogonale al gradiente
+        tangent = torch.cat([grad_x, grad_y], dim=1)  # [1,2,H,W]
+        tangent = tangent / (torch.norm(tangent, dim=1, keepdim=True) + 1e-8)  # normalizzazione
+
+        # [2,H,W] finale
+        tangent_map = tangent.squeeze(0) # [2, 204, 308]
+
+        #### SECONDA PARTE: PORTARE DA 2D LOCALE A 3D GLOBALE ####
+        # Convertiamo le componenti in NDC [-1,1]
+        dx = tangent_map[0] * 2 / (W - 1)
+        dy = tangent_map[1] * 2 / (H - 1)
+
+        # Assumiamo depth_image in [H,W] o [1,H,W]
+        depth = depth_image.squeeze(0)  # [H,W] se necessario
+
+        # Normalizzazione minima-massima tra -1 e 1
+        depth_min, depth_max = depth.min(), depth.max()
+        depth_norm = 2 * (depth - depth_min) / (depth_max - depth_min + 1e-8) - 1  # [H,W]
+
+        # Costruisci il vettore tangente
+        tangent_clip = torch.stack([dx, dy, depth_norm, torch.zeros_like(dx)], dim=-1)  # [H,W,4]
+        tangent_clip = tangent_clip.reshape(-1, 4)#.T  # [H*W,4]
+
+        # Inversa della proiezione per passare a view space
+        #inv_proj = torch.inverse(raster_settings.projmatrix).cuda()
+        #tangent_view = inv_proj @ tangent_clip  # [4,H*W]
+        #tangent_view = tangent_view[:3, :]  # scartiamo w
+
+        # Trasformiamo da view space a world space
+        tangent_world = torch.inverse(raster_settings.viewmatrix) @ tangent_clip.T  # [H*W, 4]
+        tangent_world = tangent_world[:3, :].T  # scartiamo w [N, 3]
+        #inv_view = torch.inverse(raster_settings.viewmatrix).cuda()
+        #tangent_world = inv_view[:3, :3] @ tangent_clip  # [3,H*W], solo rotazione
+
+        # Normalizzazione
+        #tangent_world = tangent_world / (torch.norm(tangent_world, dim=0, keepdim=True) + 1e-8)
+        #tangent_world = tangent_world.T.view(H, W, 3)  # [H,W,3]
+
+        #### TERZA PARTE: NORMALIZZAZIONE E ALPHA BLENDING DELLE TANGENTI VISIBILI ####
+        # Ottieni coordinate pixel delle gaussiane attive
+        x_pix = custom_screenspace_points[:, 0].long()
+        y_pix = custom_screenspace_points[:, 1].long()
+
+        # Porta tangent_world in formato [H, W, 3]
+        tangent_world_map = tangent_world.view(H, W, 3)
+
+        # Lookup: per ogni gaussiana prendi il vettore del suo pixel
+        tangent_new_all = tangent_world_map[y_pix, x_pix]  # [N, 3]
+
+        # Ottieni indici delle gaussiane attive
+        active_idx = (radii > 0).nonzero(as_tuple=True)[0]  # [N_attive]
+
+        # Estrai le tangenti solo per gli indici attivi
+        tangent_new_active = tangent_new_all[active_idx]  # [N_attive, 3]
+
+        # Normalizzazione e blending con il tangent esistente
+        tangent_new_active = tangent_new_active / (torch.norm(tangent_new_active, dim=1, keepdim=True) + 1e-8)
+
+        # Alpha blending solo sulle gaussiane attive
+        updated_tangent = pc._tangent.clone()
+        alpha = 0.1
+        updated_tangent[active_idx] = (1 - alpha) * pc._tangent[active_idx] + alpha * tangent_new_active
+
+        # Normalizzazione solo sulle gaussiane attive
+        updated_tangent[active_idx] = updated_tangent[active_idx] / (torch.norm(updated_tangent[active_idx], dim=1, keepdim=True) + 1e-8)
+        pc._tangent = updated_tangent
+        # ============================================ #
+    
     out = {
         "render": rendered_image,
-        "custom_viewspace_points": custom_screenspace_points,
+        "custom_viewspace_points": custom_screenspace_points if USE_CUSTOM_MODEL else None,
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,
@@ -146,14 +234,3 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         }
 
     return out
-
-def stats(obj):
-    min_val = obj.min()
-    max_val = obj.max()
-    mean_val = obj.mean()
-    var_val = obj.var()
-
-    print(f"{str(obj)} stats - min:", min_val.item(),
-        "max:", max_val.item(),
-        "mean:", mean_val.item(),
-        "var:", var_val.item())

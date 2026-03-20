@@ -131,7 +131,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         bg = torch.rand((3), device="cuda") if opt.random_background else background
 
-        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
+        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
 
         if (USE_CUSTOM_MODEL):
@@ -198,20 +198,23 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            #if iteration % 900 == 0:
-            #    #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
-            #    #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
-            #    sys.exit(0)
+            if USE_CUSTOM_MODEL and iteration % 500 == 0:
+                #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+                generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=20, vector_scale=0.05)
+                #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
+                #sys.exit(0)
 
             # Log and save
-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
+            # si rompe per via del pezzo in più di tangent
+            #training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
-                scene.save(iteration)
+                #scene.save(iteration) 
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False)
-                generate_tangent_field(render_pkg["custom_viewspace_points"], gaussians, render_pkg["render"], sample_step=10, vector_scale=0.25)
-                sys.exit(0)
+                if USE_CUSTOM_MODEL:
+                    generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=10, vector_scale=0.25)
+                    sys.exit(0)
 
             # Densification
             if iteration < opt.densify_until_iter:
@@ -337,7 +340,7 @@ def generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL,
             continue        
         
         # Render della scena
-        render_np = render(viewpoint_cam, gaussians, pipe, bg, scale_factor=scale_factor)
+        render_np = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, scale_factor=scale_factor)
         image = render_np["render"]
         depth_map = render_np["depth"]
 
@@ -412,7 +415,7 @@ def save_pixel_debug(custom_screenspace_points, image, sample_step=1):
     plt.savefig("output_saved/debug.png", dpi=300)
     plt.close()
 
-def generate_tangent_field(viewspace_points, gaussians, image, sample_step=1, vector_scale=1.0):
+def generate_tangent_field_old(viewspace_points, gaussians, image, camera, sample_step=1, vector_scale=1.0):
     H, W = image.shape[-2:]
 
     # Coordinate e tangenti
@@ -438,6 +441,68 @@ def generate_tangent_field(viewspace_points, gaussians, image, sample_step=1, ve
     
     factor = 1.0
     plt.quiver(x, y, -tx*factor, ty*factor, color='red', angles='xy', scale_units='xy', scale=vector_scale)
+    plt.axis('off')
+    plt.tight_layout()
+    plt.savefig("output_saved/tangent.png", dpi=300)
+    plt.close()
+
+def generate_tangent_field(render_pkg, gaussians, camera, sample_step=1, vector_scale=1.0):
+    viewspace_points = render_pkg["custom_viewspace_points"]
+    
+    image = render_pkg["render"]
+    H, W = image.shape[-2:]
+    
+    visibility_filter = render_pkg["visibility_filter"]
+
+    # 1. Filtriamo le Gaussiane: solo quelle visibili e campionate
+    indices = torch.where(visibility_filter)[0][::sample_step]
+    if len(indices) == 0:
+        print("Nessuna gaussiana visibile trovata per il plot.")
+        return
+
+    # 2. Recupera punti 2D (già proiettati in fase di rendering) e tangenti 3D
+    points_2d = viewspace_points[::sample_step].cpu().detach()
+    t_3d = gaussians._tangent[::sample_step].cpu().detach() # Supponendo sia [N, 3]
+    w = torch.zeros(t_3d.shape[0], 1)
+    t_4d = torch.cat([t_3d, w], dim=1)  # [N,4]
+    
+    # 3. Trasformiamo le tangenti 3D nello spazio camera
+    # Usiamo solo la parte di rotazione della world_view_transform
+    # Nota: le matrici in Gaussian Splatting sono spesso trasposte [4, 4]
+    P = camera.full_proj_transform.cpu().detach()
+    V = camera.world_view_transform.cpu().detach()
+    
+    # Moltiplicazione:
+    #t_proj = t_4d @ V
+    #t_view = t_proj @ P
+    t_view = (P @ V @ t_4d.T).T # [N,4]
+
+    norm = np.linalg.norm(t_view, axis=1, keepdims=True)
+    t_view = t_view / (norm + 1e-8)  # Avoid division by zero
+    t_view = np.cross(t_view[:, :3], np.array([0,1,0]))
+    
+    # 3. Estraiamo solo le componenti X e Y per la proiezione "semplice"
+    # Nota: Invertiamo ty se l'asse Y dell'immagine è invertito rispetto allo spazio camera
+    tx = t_view[:, 0]
+    ty = -t_view[:, 1] # Invertiamo per matchare l'asse Y dei pixel
+
+    # Coordinate pixel
+    x = points_2d[:, 0]
+    y = points_2d[:, 1]
+
+    # Visualizzazione
+    plt.figure(figsize=(10,10))
+    img_disp = image.cpu().permute(1,2,0).numpy()
+    plt.imshow(img_disp)
+    
+    # Usiamo quiver per disegnare i vettori proiettati
+    plt.quiver(x, y, tx, ty, 
+                color='red', 
+                angles='xy', 
+                scale_units='xy', 
+                width=0.0015,
+                scale=vector_scale)
+    
     plt.axis('off')
     plt.tight_layout()
     plt.savefig("output_saved/tangent.png", dpi=300)
@@ -532,17 +597,6 @@ def compute_color_gradient(image):
     # combinazione dei tre canali in un singolo gradiente (media)
     grad_combined = torch.mean(torch.stack(grads, dim=0), dim=0)
     return grad_combined  # (B,1,H,W)
-
-def stats(obj):
-    min_val = obj.min()
-    max_val = obj.max()
-    mean_val = obj.mean()
-    var_val = obj.var()
-
-    print(f"{str(obj)} stats - min:", min_val.item(),
-        "max:", max_val.item(),
-        "mean:", mean_val.item(),
-        "var:", var_val.item())
 
 if __name__ == "__main__":
     # Set up command line argument parser

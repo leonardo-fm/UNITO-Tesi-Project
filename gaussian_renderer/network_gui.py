@@ -13,7 +13,6 @@ import torch
 import traceback
 import socket
 import json
-from scene.cameras import MiniCam
 
 host = "127.0.0.1"
 port = 6009
@@ -76,7 +75,6 @@ def receive():
             world_view_transform[:,2] = -world_view_transform[:,2]
             full_proj_transform = torch.reshape(torch.tensor(message["view_projection_matrix"]), (4, 4)).cuda()
             full_proj_transform[:,1] = -full_proj_transform[:,1]
-            custom_cam = MiniCam(width, height, fovy, fovx, znear, zfar, world_view_transform, full_proj_transform)
         except Exception as e:
             print("")
             traceback.print_exc()

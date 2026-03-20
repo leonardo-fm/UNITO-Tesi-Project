@@ -1,0 +1,232 @@
+    # ============================================ #
+    #### PRIMA PARTE: GENERARE TANGENTI AL GRADIENTE PER OGNI PIXEL ####   
+    # Assicuriamoci che l'immagine abbia dimensione [1,C,H,W]
+    img = rendered_image.unsqueeze(0).float()  # [1,3,H,W] se RGB
+
+    # Calcolo della luminanza
+    luminance = 0.2126 * img[:,0:1,...] + 0.7152 * img[:,1:2,...] + 0.0722 * img[:,2:3,...]  # [1,1,H,W]
+
+    # Assumendo depth_image [H,W] o [1,H,W]
+    depth = depth_image.unsqueeze(0) # [1,1,H,W]
+
+    # Normalizziamo la depth tra 0 e 1
+    depth_norm = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8)
+
+    # Concatenazione luminanza + depth
+    img_combined = torch.cat([luminance, depth_norm], dim=1)  # [1,2,H,W]
+
+    # Kernel convoluzionali per derivata finita 8-neighbors più equilibrati su x e y
+    kernel_dx = torch.tensor([[-1,0,1],[-2,0,2],[-1,0,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
+    kernel_dy = torch.tensor([[-1,-2,-1],[0,0,0],[1,2,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
+
+    # Convolviamo ciascun canale separatamente
+    grad_x = F.conv2d(img_combined, kernel_dx.repeat(2,1,1,1), padding=1, groups=2)  # [1,2,H,W]
+    grad_y = F.conv2d(img_combined, kernel_dy.repeat(2,1,1,1), padding=1, groups=2)  # [1,2,H,W]
+
+    # Media ponderata sui canali senza annullare i segni
+    grad_x = torch.sign(grad_x) * grad_x.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
+    grad_y = torch.sign(grad_y) * grad_y.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
+
+    # Tangente ortogonale al gradiente
+    tangent = torch.cat([-grad_y, grad_x], dim=1)  # [1,2,H,W]
+    tangent = tangent / (torch.norm(tangent, dim=1, keepdim=True) + 1e-8)  # normalizzazione
+
+    # [2,H,W] finale
+    tangent_map = tangent.squeeze(0)
+
+    #### SECONDA PARTE: PORTARE DA 2D LOCALE A 3D GLOBALE ####
+    # Convertiamo le componenti in NDC [-1,1]
+    dx = tangent_map[0] * 2 / (W - 1)
+    dy = tangent_map[1] * 2 / (H - 1)
+
+    # Assumiamo depth_image in [H,W] o [1,H,W]
+    depth = depth_image.squeeze(0)  # [H,W] se necessario
+
+    # Normalizzazione minima-massima tra -1 e 1
+    depth_min, depth_max = depth.min(), depth.max()
+    depth_norm = 2 * (depth - depth_min) / (depth_max - depth_min + 1e-8) - 1  # [H,W]
+
+    # Costruisci il vettore tangente
+    tangent_clip = torch.stack([dx, dy, torch.zeros_like(dx), torch.zeros_like(dx)], dim=-1)  # [H,W,4]
+    tangent_clip = tangent_clip.reshape(-1, 4).T  # [4,H*W]
+
+    # Inversa della proiezione per passare a view space
+    inv_proj = torch.inverse(raster_settings.projmatrix).cuda()
+    tangent_view = inv_proj @ tangent_clip  # [4,H*W]
+    tangent_view = tangent_view[:3, :]  # scartiamo w
+
+    # Trasformiamo da view space a world space
+    inv_view = torch.inverse(raster_settings.viewmatrix).cuda()
+    tangent_world = inv_view[:3, :3] @ tangent_view  # [3,H*W], solo rotazione
+
+    # Normalizzazione
+    tangent_world = tangent_world / (torch.norm(tangent_world, dim=0, keepdim=True) + 1e-8)
+    tangent_world = tangent_world.T.view(H, W, 3)  # [H,W,3]
+
+    #### TERZA PARTE: NORMALIZZAZIONE E ALPHA BLENDING DELLE TANGENTI VISIBILI ####
+    # Ottieni indici delle gaussiane attive
+    active_idx = (radii > 0).nonzero(as_tuple=True)[0]  # [N_attive]
+
+    # Estrai le tangenti solo per gli indici attivi
+    tangent_new_active = tangent_world[y_pix[active_idx].long(), x_pix[active_idx].long(), :]  # [N_attive,3]
+
+    # Normalizzazione e blending con il tangent esistente
+    tangent_new_active = tangent_new_active / (torch.norm(tangent_new_active, dim=1, keepdim=True) + 1e-8)
+
+    # Alpha blending solo sulle gaussiane attive
+    updated_tangent = pc._tangent.clone()
+    alpha = 0.1
+    updated_tangent[active_idx] = (1 - alpha) * pc._tangent[active_idx] + alpha * tangent_new_active
+
+    # Normalizzazione solo sulle gaussiane attive
+    updated_tangent[active_idx] = updated_tangent[active_idx] / (torch.norm(updated_tangent[active_idx], dim=1, keepdim=True) + 1e-8)
+    pc._tangent = updated_tangent
+    # ============================================ #
+
+
+
+    def generate_tangent_field(render_pkg, gaussians, camera, sample_step=20, vector_scale=1.0):
+    # Recupero dati dal pacchetto di rendering
+    image = render_pkg["render"] # [3, H, W]
+    viewspace_points = render_pkg["viewspace_points"] # [N, 2] o [N, 3] a seconda dell'implementazione
+    visibility_filter = render_pkg["visibility_filter"] # [N] bool
+    
+    H, W = image.shape[-2:]
+    
+    # 1. Filtriamo subito le Gaussiane: solo quelle visibili e campionate
+    # Il campionamento (sample_step) è vitale per non soffocare l'immagine di frecce
+    indices = torch.where(visibility_filter)[0][::sample_step]
+    
+    if len(indices) == 0:
+        print("Nessuna gaussiana visibile trovata per il plot.")
+        return
+
+    # 2. Estraiamo punti 2D e tangenti 3D corrispondenti
+    points_2d = viewspace_points[indices].cpu().detach()
+    t_3d = gaussians._tangent[indices].cpu().detach() # [N_filtered, 3]
+    
+    # 3. Trasformazione Tangenti da World a View Space
+    # Usiamo la world_view_transform (che è Camera-to-World o World-to-Camera)
+    # Nello splatting standard, camera.world_view_transform è World-to-Camera
+    W2C = camera.world_view_transform[:3, :3].cpu().detach()
+    
+    # t_view = t_3d @ W2C (se W2C è memorizzata trasposta) o W2C @ t_3d.T
+    # Di solito in GS è:
+    t_view = t_3d @ W2C 
+
+    # 4. Proiezione delle componenti per la visualizzazione
+    # In coordinate immagine: X va a destra, Y va in basso.
+    # Nello spazio camera standard (OpenGL): X destra, Y su.
+    # Quindi dobbiamo invertire la componente Y per il plot.
+    tx = t_view[:, 0]
+    ty = -t_view[:, 1] # Invertiamo per matchare l'asse Y dei pixel
+
+    # Coordinate pixel
+    x_coords = points_2d[:, 0]
+    y_coords = points_2d[:, 1]
+
+    # Visualizzazione
+    plt.figure(figsize=(12, 12))
+    img_disp = image.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy()
+    plt.imshow(img_disp)
+    
+    # Quiver plot
+    # scale=1.0 / vector_scale: un valore più alto di scale rende le frecce più corte
+    plt.quiver(x_coords, y_coords, tx, ty, 
+               color='cyan', # Cyan stacca meglio sul rosso/nero
+               angles='xy', 
+               scale_units='xy', 
+               scale=1.0 / vector_scale,
+               width=0.0015, # Spessore linea
+               headwidth=3)
+    
+    plt.axis('off')
+    plt.title(f"Tangent Field (Visible Gaussians: {len(indices)})")
+    
+    import os
+    os.makedirs("output_saved", exist_ok=True)
+    plt.savefig("output_saved/tangent_field.png", dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"Mappa delle tangenti salvata in output_saved/tangent_field.png")
+
+
+    # ============================================ #
+    #### PRIMA PARTE: GRADIENTI COERENTI ####   
+    img = rendered_image.unsqueeze(0).float() 
+
+    # 1. Calcolo Luminanza + Depth (come prima)
+    lum = 0.2126 * img[:,0:1,...] + 0.7152 * img[:,1:2,...] + 0.0722 * img[:,2:3,...]
+    depth = depth_image.unsqueeze(0)
+    depth_n = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8)
+    
+    # Uniamo i canali
+    combined = torch.cat([lum, depth_n], dim=1) # [1,2,H,W]
+
+    # --- CAMBIAMENTO MIRATO 1: SMOOTHING ---
+    # Sfocare leggermente l'immagine rimuove i micro-salti di direzione dei vettori
+    combined = F.avg_pool2d(combined, kernel_size=3, stride=1, padding=1)
+
+    # 2. Gradienti con Sobel
+    kernel_dx = torch.tensor([[-1,0,1],[-2,0,2],[-1,0,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
+    kernel_dy = torch.tensor([[-1,-2,-1],[0,0,0],[1,2,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
+    
+    gx = F.conv2d(combined, kernel_dx.repeat(2,1,1,1), padding=1, groups=2)
+    gy = F.conv2d(combined, kernel_dy.repeat(2,1,1,1), padding=1, groups=2)
+
+    # --- CAMBIAMENTO MIRATO 2: COERENZA LOCALE ---
+    # Media dei gradienti dei due canali (Luminanza e Depth)
+    # E poi un ulteriore smoothing sui gradienti stessi per evitare "jitter"
+    gx_final = gx.mean(dim=1, keepdim=True)
+    gy_final = gy.mean(dim=1, keepdim=True)
+    
+    # Applichiamo un filtro box per far sì che i vettori vicini "si parlino"
+    gx_final = F.avg_pool2d(gx_final, kernel_size=5, stride=1, padding=2)
+    gy_final = F.avg_pool2d(gy_final, kernel_size=5, stride=1, padding=2)
+
+    # 3. Tangente 2D
+    # Ruotiamo di 90 gradi per avere la direzione del bordo, non la perpendicolare
+    tx = -gy_final
+    ty = gx_final
+    
+    # Normalizzazione 2D
+    norm2d = torch.sqrt(tx*tx + ty*ty + 1e-8)
+    tx, ty = tx/norm2d, ty/norm2d
+
+    #### SECONDA PARTE: TRASFORMAZIONE GEOMETRICA ####
+    # Usiamo dx e dy come spostamenti infinitesimali nel Clip Space
+    dx_clip = tx.squeeze() * (2.0 / W)
+    dy_clip = ty.squeeze() * (2.0 / H)
+
+    # Costruiamo il vettore 4D (Z=0 e W=0 perché è una direzione, non un punto!)
+    # Questo è il punto cruciale che dicevi: deve essere un vettore puro.
+    t_clip = torch.stack([dx_clip, dy_clip, torch.zeros_like(dx_clip), torch.zeros_like(dx_clip)], dim=-1)
+    t_clip = t_clip.reshape(-1, 4).T 
+
+    # Proiezione inversa
+    inv_proj = torch.inverse(raster_settings.projmatrix).cuda()
+    t_view = (inv_proj @ t_clip)[:3, :] # Direzione in View Space
+
+    # Trasformazione in World Space (solo rotazione della camera)
+    inv_view = torch.inverse(raster_settings.viewmatrix).cuda()
+    t_world = inv_view[:3, :3] @ t_view 
+    
+    # Normalizzazione finale World
+    t_world = t_world / (torch.norm(t_world, dim=0, keepdim=True) + 1e-8)
+    t_world = t_world.T.view(H, W, 3)
+
+    #### TERZA PARTE: AGGIORNAMENTO GAUSSIANE ####
+    active_idx = (radii > 0).nonzero(as_tuple=True)[0]
+    
+    # Prendiamo le direzioni calcolate per ogni gaussiana attiva
+    t_new = t_world[y_pix[active_idx].long(), x_pix[active_idx].long(), :]
+
+    # Blending lento per stabilità (alpha basso = meno flickering)
+    updated_tangent = pc._tangent.clone()
+    alpha = 0.05 
+    old_t = updated_tangent[active_idx]
+    
+    # Mix e ri-normalizzazione
+    updated = (1 - alpha) * old_t + alpha * t_new
+    updated_tangent[active_idx] = updated / (torch.norm(updated, dim=1, keepdim=True) + 1e-8)
+    pc._tangent = updated_tangent
+    # ============================================ #
