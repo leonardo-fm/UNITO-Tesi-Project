@@ -168,28 +168,20 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         dx = tangent_map[0] * 2 / (W - 1)
         dy = tangent_map[1] * 2 / (H - 1)
 
-        # Assumiamo depth_image in [H,W] o [1,H,W]
-        depth = depth_image.squeeze(0)  # [H,W] se necessario
-
-        # Normalizzazione minima-massima tra -1 e 1
-        depth_min, depth_max = depth.min(), depth.max()
-        depth_norm = 2 * (depth - depth_min) / (depth_max - depth_min + 1e-8) - 1  # [H,W]
-
         # Costruisci il vettore tangente
-        tangent_clip = torch.stack([dx, dy, depth_norm, torch.zeros_like(dx)], dim=-1)  # [H,W,4]
-        tangent_clip = tangent_clip.reshape(-1, 4)#.T  # [H*W,4]
+        tangent_clip = torch.stack([dx, dy, torch.zeros_like(dx)], dim=-1)  # [H,W,3]
+        tangent_clip = tangent_clip.reshape(-1, 3)#.T  # [H*W,3]
+
+        # Trasformiamo da view space a world space
+        tangent_world = torch.inverse(raster_settings.viewmatrix[:3, :3]) @ tangent_clip.T  # [H*W, 3]
+        #tangent_world = inv_view[:3, :3] @ tangent_clip  # [3,H*W], solo rotazione
+        #inv_view = torch.inverse(raster_settings.viewmatrix).cuda()
 
         # Inversa della proiezione per passare a view space
         #inv_proj = torch.inverse(raster_settings.projmatrix).cuda()
-        #tangent_view = inv_proj @ tangent_clip  # [4,H*W]
-        #tangent_view = tangent_view[:3, :]  # scartiamo w
-
-        # Trasformiamo da view space a world space
-        tangent_world = torch.inverse(raster_settings.viewmatrix) @ tangent_clip.T  # [H*W, 4]
-        tangent_world = tangent_world[:3, :].T  # scartiamo w [N, 3]
-        #inv_view = torch.inverse(raster_settings.viewmatrix).cuda()
-        #tangent_world = inv_view[:3, :3] @ tangent_clip  # [3,H*W], solo rotazione
-
+        #tangent_world = torch.inverse(raster_settings.projmatrix) @ tangent_world # [H*W, 4]
+        tangent_world = tangent_world.T #[:3, :].T  # scartiamo w [N, 3]
+        
         # Normalizzazione
         #tangent_world = tangent_world / (torch.norm(tangent_world, dim=0, keepdim=True) + 1e-8)
         #tangent_world = tangent_world.T.view(H, W, 3)  # [H,W,3]
@@ -211,16 +203,29 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         # Estrai le tangenti solo per gli indici attivi
         tangent_new_active = tangent_new_all[active_idx]  # [N_attive, 3]
 
-        # Normalizzazione e blending con il tangent esistente
-        tangent_new_active = tangent_new_active / (torch.norm(tangent_new_active, dim=1, keepdim=True) + 1e-8)
-
         # Alpha blending solo sulle gaussiane attive
         updated_tangent = pc._tangent.clone()
         alpha = 0.1
+        
+        #print("Vettore pre view: ", tangent_clip[active_idx[0]])
+        #print("Vettore post view: ", tangent_world[active_idx[0]])
+        #print("Vettore corrente: ", updated_tangent[active_idx[0]])
+        #print("Gradiente: ", tangent_new_active[0])
+        
         updated_tangent[active_idx] = (1 - alpha) * pc._tangent[active_idx] + alpha * tangent_new_active
-
-        # Normalizzazione solo sulle gaussiane attive
-        updated_tangent[active_idx] = updated_tangent[active_idx] / (torch.norm(updated_tangent[active_idx], dim=1, keepdim=True) + 1e-8)
+        
+        #print("Vettore risultante: ", updated_tangent[active_idx[0]])
+        #t_4d = torch.cat([updated_tangent[active_idx[0]], torch.zeros(1, device=updated_tangent.device)])
+        #P = raster_settings.projmatrix
+        #V = raster_settings.viewmatrix
+        #R = V[:3, :3]
+        #vettore = updated_tangent[active_idx[0]]
+        #vettore_locale = (R @ vettore.T).T
+        #print(R)
+        #print(f"Vettore locale: {vettore_locale.detach().cpu().numpy().round(5)}")
+        #print(f"Vettore mondiale: {(torch.inverse(R) @ vettore_locale.T).T.detach().cpu().numpy().round(5)}")
+        #print("-------------------")
+        
         pc._tangent = updated_tangent
         # ============================================ #
     

@@ -147,12 +147,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         sr_image = image
         gt_image = viewpoint_cam.original_image.cuda()
 
-        if (USE_CUSTOM_MODEL):
-            mask = torch.rand(viewpoint_cam.original_image.shape[-2:]) < 0.05
-            mask = mask.unsqueeze(0).expand(viewpoint_cam.original_image.shape[0], -1, -1)
-            Ll1 = l1_loss(sr_image[mask], gt_image[mask])
-        else:
-            Ll1 = l1_loss(sr_image, gt_image)
+        Ll1 = l1_loss(sr_image, gt_image)
+        if USE_CUSTOM_MODEL:
+            residual_map = result_cnn["residuals_map"]
+
+        #if (USE_CUSTOM_MODEL): # refuso di quando facevo compressed sensing
+        #    mask = torch.rand(viewpoint_cam.original_image.shape[-2:]) < 0.05
+        #    mask = mask.unsqueeze(0).expand(viewpoint_cam.original_image.shape[0], -1, -1)
+        #    Ll1 = l1_loss(sr_image[mask], gt_image[mask])
+        #else:
         
         if FUSED_SSIM_AVAILABLE:
             ssim_value = fused_ssim(sr_image.unsqueeze(0), gt_image.unsqueeze(0))
@@ -198,11 +201,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            if USE_CUSTOM_MODEL and iteration % 500 == 0:
-                #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
-                generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=20, vector_scale=0.05)
-                #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
-                #sys.exit(0)
+            #if USE_CUSTOM_MODEL and iteration % 200 == 0:
+            #    #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+            #    #visualize_gradient(render_pkg, tangent=True, sample_step=2, vector_scale=0.4)
+            #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=10, vector_scale=0.2)
+            #    #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
+            #    #sys.exit(0)
 
             # Log and save
             # si rompe per via del pezzo in più di tangent
@@ -213,7 +217,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False)
                 if USE_CUSTOM_MODEL:
-                    generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=10, vector_scale=0.25)
+                    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=10, vector_scale=0.2)
                     sys.exit(0)
 
             # Densification
@@ -225,7 +229,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians_residual = compute_gaussian_residual(result_cnn["residuals_map"], render_pkg, gaussians, depth_balance=depth_balance) if USE_CUSTOM_MODEL else None
+                    gaussians_residual = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance) if USE_CUSTOM_MODEL else None
                     gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
 
                 if reset_opacity:
@@ -312,6 +316,10 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
 
 def upscale_function(image, depth_map, model):
     ##### UPSCALE #####
+    result = cnn_upscale(image, depth_map, model)
+    return result
+
+def cnn_upscale(image, depth_map, model):
     image = image.unsqueeze(0)
     depth = depth_map.unsqueeze(0)
     
@@ -415,35 +423,77 @@ def save_pixel_debug(custom_screenspace_points, image, sample_step=1):
     plt.savefig("output_saved/debug.png", dpi=300)
     plt.close()
 
-def generate_tangent_field_old(viewspace_points, gaussians, image, camera, sample_step=1, vector_scale=1.0):
-    H, W = image.shape[-2:]
+def visualize_gradient(render_pkg, tangent=False, sample_step=10, vector_scale=1.0):
+    image = render_pkg["render"]  # [3,H,W]
 
-    # Coordinate e tangenti
-    points = viewspace_points[::sample_step].cpu().detach()
-    t = gaussians._tangent[::sample_step].cpu().detach()
-    
-    x_pix = points[:, 0]
-    y_pix = points[:, 1]
+    # [1,3,H,W]
+    img = image.unsqueeze(0).float()
 
-    # Maschera per punti validi dentro l'immagine
-    mask = (x_pix >= 0) & (x_pix < W) & (y_pix >= 0) & (y_pix < H)
-    points = points[mask]
-    t = t[mask]
+    # Luminanza
+    luminance = (
+        0.2126 * img[:, 0:1, ...] +
+        0.7152 * img[:, 1:2, ...] +
+        0.0722 * img[:, 2:3, ...]
+    )  # [1,1,H,W]
 
-    x = points[:, 0]
-    y = points[:, 1]
-    tx = t[:, 0]
-    ty = t[:, 1]
+    # Kernel Sobel
+    kernel_dx = torch.tensor([[-1,0,1],[-2,0,2],[-1,0,1]], dtype=torch.float32, device=img.device).view(1,1,3,3)
+    kernel_dy = torch.tensor([[-1,-2,-1],[0,0,0],[1,2,1]], dtype=torch.float32, device=img.device).view(1,1,3,3)
 
+    # Gradiente
+    grad_x = F.conv2d(luminance, kernel_dx, padding=1)
+    grad_y = F.conv2d(luminance, kernel_dy, padding=1)
+
+    # Magnitudine
+    grad_mag = torch.sqrt(grad_x**2 + grad_y**2)
+
+    # --- PREPARAZIONE DATI CPU ---
+    grad_mag_np = grad_mag.squeeze().detach().cpu().numpy()
+    grad_mag_np = (grad_mag_np - grad_mag_np.min()) / (grad_mag_np.max() + 1e-8)
+
+    gx = grad_x.squeeze().detach().cpu().numpy()
+    gy = grad_y.squeeze().detach().cpu().numpy()
+
+    H, W = grad_mag_np.shape
+
+    # --- CAMPIONAMENTO ---
+    ys = np.arange(0, H, sample_step)
+    xs = np.arange(0, W, sample_step)
+    X, Y = np.meshgrid(xs, ys)
+
+    if not tangent:
+        # gradiente
+        U = gx[ys][:, xs]
+        V = -gy[ys][:, xs]  # inversione asse Y per plotting
+    else:
+        # tangente
+        U = -gy[ys][:, xs]
+        V = -gx[ys][:, xs]  # inversione asse Y per plotting
+
+    # Normalizzazione vettori (solo direzione)
+    #norm = np.sqrt(U**2 + V**2) + 1e-8
+    #U = U / norm
+    #V = V / norm
+
+    # --- PLOT ---
     plt.figure(figsize=(10,10))
-    img_disp = image.cpu().permute(1,2,0).numpy()
-    plt.imshow(img_disp)
-    
-    factor = 1.0
-    plt.quiver(x, y, -tx*factor, ty*factor, color='red', angles='xy', scale_units='xy', scale=vector_scale)
+    plt.imshow(grad_mag_np, cmap='gray')
+
+    plt.quiver(
+        X, Y, U, V,
+        color='red',
+        angles='xy',
+        scale_units='xy',
+        scale=vector_scale,
+        width=0.002
+    )
+
     plt.axis('off')
     plt.tight_layout()
-    plt.savefig("output_saved/tangent.png", dpi=300)
+    if not tangent:
+        plt.savefig(f"output_saved/gradient_with_vectors.png", dpi=300)
+    else:
+        plt.savefig(f"output_saved/tangent_with_vectors.png", dpi=300)
     plt.close()
 
 def generate_tangent_field(render_pkg, gaussians, camera, sample_step=1, vector_scale=1.0):
@@ -455,14 +505,15 @@ def generate_tangent_field(render_pkg, gaussians, camera, sample_step=1, vector_
     visibility_filter = render_pkg["visibility_filter"]
 
     # 1. Filtriamo le Gaussiane: solo quelle visibili e campionate
-    indices = torch.where(visibility_filter)[0][::sample_step]
+    indices = torch.where(visibility_filter)[0]
     if len(indices) == 0:
         print("Nessuna gaussiana visibile trovata per il plot.")
         return
 
     # 2. Recupera punti 2D (già proiettati in fase di rendering) e tangenti 3D
-    points_2d = viewspace_points[::sample_step].cpu().detach()
-    t_3d = gaussians._tangent[::sample_step].cpu().detach() # Supponendo sia [N, 3]
+    points_2d = viewspace_points[indices][::sample_step].cpu().detach()
+    print(points_2d.min(dim=0), points_2d.max(dim=0))
+    t_3d = gaussians._tangent[indices][::sample_step].cpu().detach() # Supponendo sia [N, 3]
     w = torch.zeros(t_3d.shape[0], 1)
     t_4d = torch.cat([t_3d, w], dim=1)  # [N,4]
     
@@ -475,16 +526,22 @@ def generate_tangent_field(render_pkg, gaussians, camera, sample_step=1, vector_
     # Moltiplicazione:
     #t_proj = t_4d @ V
     #t_view = t_proj @ P
-    t_view = (P @ V @ t_4d.T).T # [N,4]
+    #t_view = (P @ V @ t_4d.T).T # [N,4]
+    t_view = (V[:3, :3] @ t_3d.T).T
 
-    norm = np.linalg.norm(t_view, axis=1, keepdims=True)
-    t_view = t_view / (norm + 1e-8)  # Avoid division by zero
-    t_view = np.cross(t_view[:, :3], np.array([0,1,0]))
+    #norm = np.linalg.norm(t_view, axis=1, keepdims=True)
+    #t_view = t_view / (norm + 1e-8)  # Avoid division by zero
+    print(t_view)
     
     # 3. Estraiamo solo le componenti X e Y per la proiezione "semplice"
     # Nota: Invertiamo ty se l'asse Y dell'immagine è invertito rispetto allo spazio camera
     tx = t_view[:, 0]
     ty = -t_view[:, 1] # Invertiamo per matchare l'asse Y dei pixel
+
+    norm = torch.sqrt(tx**2 + ty**2).cpu().numpy()
+    scale = np.max(norm) + 1e-8
+    tx = tx / scale
+    ty = ty / scale
 
     # Coordinate pixel
     x = points_2d[:, 0]
@@ -500,12 +557,12 @@ def generate_tangent_field(render_pkg, gaussians, camera, sample_step=1, vector_
                 color='red', 
                 angles='xy', 
                 scale_units='xy', 
-                width=0.0015,
+                width=0.002,
                 scale=vector_scale)
     
     plt.axis('off')
     plt.tight_layout()
-    plt.savefig("output_saved/tangent.png", dpi=300)
+    plt.savefig("output_saved/gradient.png", dpi=300)
     plt.close()
 
 def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balance=0.5):
