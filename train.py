@@ -136,8 +136,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         if (USE_CUSTOM_MODEL):
             #### UPSCALE FUNC ####
-            result_cnn = upscale_function(image, depth_map, model)
-            image = result_cnn["image"]
+            upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model)
+            image = upscale_result["image"]
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -149,7 +149,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         Ll1 = l1_loss(sr_image, gt_image)
         if USE_CUSTOM_MODEL:
-            residual_map = result_cnn["residuals_map"]
+            residual_map = upscale_result["residuals_map"]
 
         #if (USE_CUSTOM_MODEL): # refuso di quando facevo compressed sensing
         #    mask = torch.rand(viewpoint_cam.original_image.shape[-2:]) < 0.05
@@ -201,23 +201,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            #if USE_CUSTOM_MODEL and iteration % 200 == 0:
-            #    #generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+            #if USE_CUSTOM_MODEL and iteration % 300 == 0:
+            #    #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
             #    #visualize_gradient(render_pkg, tangent=True, sample_step=2, vector_scale=0.4)
-            #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=10, vector_scale=0.2)
+            #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
             #    #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
-            #    #sys.exit(0)
+            #    evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
+            #    visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, tangent=True, sample_step=10, vector_scale=1.0)
+            #    sys.exit(0)
 
             # Log and save
             # si rompe per via del pezzo in più di tangent
             #training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
-                #scene.save(iteration) 
+                #scene.save(iteration)  
+                evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
-                generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False)
+                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False)
                 if USE_CUSTOM_MODEL:
-                    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, sample_step=10, vector_scale=0.2)
+                    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
                     sys.exit(0)
 
             # Densification
@@ -314,14 +317,139 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         torch.cuda.empty_cache()
 
-def upscale_function(image, depth_map, model):
+### UPSCALE ###
+def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model):
     ##### UPSCALE #####
-    result = cnn_upscale(image, depth_map, model)
+    #result = cnn_upscale(render_pkg, model)
+    #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
+    result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     return result
 
-def cnn_upscale(image, depth_map, model):
-    image = image.unsqueeze(0)
-    depth = depth_map.unsqueeze(0)
+def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
+    # immagine low-res renderizzata [C, H, W]
+    image_lr = render_pkg["render"]
+
+    # ground truth originale [C, H_gt, W_gt]
+    image_gt = camera.original_image
+
+    C, H, W = image_lr.shape
+    _, H_gt, W_gt = image_gt.shape
+
+    # upscale bicubico della render
+    image_hr = F.interpolate( image_lr.unsqueeze(0), size=(H_gt, W_gt), mode='bicubic', align_corners=False)[0]
+
+    # assicurarsi che GT sia nello stesso device e range
+    image_gt = image_gt.to(image_hr.device)
+
+    # residual rispetto alla GT
+    residuals_map = (image_hr - image_gt).abs()
+
+    # riduzione canali a mappa scalare
+    residuals_map = residuals_map.mean(0, keepdim=True)
+
+    return {"image": image_hr, "residuals_map": residuals_map}
+
+def tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size):
+    alpha = 2
+
+    # immagine low-res [C,H,W]
+    image_lr = render_pkg["render"]  
+    C, H, W = image_lr.shape
+
+    # upscaling dimensioni
+    Hh, Wh = original_size
+
+    # base: upsample bilineare (serve come I(x))
+    image_up = F.interpolate(image_lr.unsqueeze(0), size=(Hh, Wh), mode='bilinear', align_corners=False)[0]
+
+    # griglia high-res
+    ys, xs = torch.meshgrid(
+        torch.arange(Hh, device=image_lr.device),
+        torch.arange(Wh, device=image_lr.device),
+        indexing='ij'
+    )
+
+    # coordinate low-res corrispondenti
+    xs_lr = xs.float() / scale_factor
+    ys_lr = ys.float() / scale_factor
+
+    # indice intero (pixel base)
+    x0 = xs_lr.long().clamp(0, W - 1)
+    y0 = ys_lr.long().clamp(0, H - 1)
+
+    # delta locale (δ)
+    dx = xs_lr - x0.float()
+    dy = ys_lr - y0.float()
+
+    # recupero gradiente
+    grad = build_gradient_map(render_pkg, gaussians, camera)
+    gx = grad[..., 0]
+    gy = grad[..., 1]
+
+    # campiona gradiente nei pixel base
+    gx_sample = gx[y0, x0]
+    gy_sample = gy[y0, x0]
+
+    # espandi su canali
+    gx_sample = gx_sample.unsqueeze(0)
+    gy_sample = gy_sample.unsqueeze(0)
+
+    # applica sviluppo lineare
+    image_hr = image_up + alpha * (gx_sample * dx.unsqueeze(0) + gy_sample * dy.unsqueeze(0))
+
+    # residual (quanto il gradiente modifica il valore)
+    residuals_map = (gx_sample * dx.unsqueeze(0) + gy_sample * dy.unsqueeze(0)).abs()
+
+    return {"image": image_hr, "residuals_map": residuals_map}
+
+def build_gradient_map(render_pkg, gaussians, camera):
+    C, H, W = render_pkg["render"].shape
+    # gaussiane visibili
+    visible = render_pkg["visibility_filter"].squeeze(1)
+
+    # posizioni in screen/view space [N,3] -> prendiamo x,y
+    points_view = render_pkg["custom_viewspace_points"][visible]
+    xy = points_view[:, :2]
+
+    # gradienti associati alle gaussiane visibili [N,2]
+    grad = gaussians._tangent[visible]
+
+    # proiezione del gradiente sul piano
+    V = camera.world_view_transform
+    grad = (V[:3, :3] @ grad.T).T[:, :2]
+
+    # inizializzazione mappe
+    grad_map = torch.zeros((H, W, 2), device=xy.device)
+    count_map = torch.zeros((H, W, 1), device=xy.device)
+
+    # discretizzazione pixel
+    x_pix = xy[:, 0].long()
+    y_pix = xy[:, 1].long()
+
+    # clamp per sicurezza
+    x_pix = x_pix.clamp(0, W - 1)
+    y_pix = y_pix.clamp(0, H - 1)
+
+    # accumulo (splatting semplice)
+    grad_map[y_pix, x_pix] += grad
+    count_map[y_pix, x_pix] += 1
+
+    # media nei pixel con contributi multipli
+    mask = (count_map > 0).squeeze(-1)  # [H, W]
+
+    valid_grad = grad_map[mask]                 # [N, 2]
+    valid_count = count_map.squeeze(-1)[mask]   # [N]
+
+    # evitare mismatch: espandi count a [N, 1]
+    valid_count = valid_count.unsqueeze(1)
+
+    grad_map[mask] = valid_grad / valid_count # [H, W, 2]
+
+    return grad_map
+
+def cnn_upscale(render_pkg, model):
+    image = render_pkg["render"].unsqueeze(0)
+    depth = render_pkg["depth"].unsqueeze(0)
     
     # normalizzazione depth
     depth = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8)
@@ -336,16 +464,78 @@ def cnn_upscale(image, depth_map, model):
 
     return {"image": image, "residuals_map": residuals_map}
 
-def generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False):    
+def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balance=0.5):
+    device = residuals_map.device
+    H_hr, W_hr = residuals_map.shape[1:]
+    H_lr, W_lr = render_out["depth"].shape[1:]
+
+    # ridimensionamento residui HR -> LR mantenendo batch
+    residuals_lr = F.interpolate(residuals_map.unsqueeze(0), size=(H_lr, W_lr), mode="bilinear", align_corners=False).squeeze(0)
+
+    # normalizzazione lungo le dimensioni spaziali
+    residuals_min = residuals_lr.amin(dim=(1, 2), keepdim=True)
+    residuals_max = residuals_lr.amax(dim=(1, 2), keepdim=True)
+    residuals_norm = (residuals_lr - residuals_min) / (residuals_max - residuals_min + 1e-8)
+
+    # normalizzazione depth mantenendo batch
+    depth_full = render_out["depth"]
+    depth_min = depth_full.amin(dim=(1, 2), keepdim=True)
+    depth_max = depth_full.amax(dim=(1, 2), keepdim=True)
+    depth_norm = (depth_full - depth_min) / (depth_max - depth_min + 1e-8)
+
+    # combinazione residual + depth mantenendo batch
+    res_map = (depth_balance * residuals_norm) + ((1 - depth_balance) * depth_norm)
+    res_map_min = res_map.amin(dim=(1, 2), keepdim=True)
+    res_map_max = res_map.amax(dim=(1, 2), keepdim=True)
+    res_map_norm = (res_map - res_map_min) / (res_map_max - res_map_min + 1e-8)
+
+    # gaussiane visibili
+    visible_gaussians = render_out["visibility_filter"].squeeze(1)
+
+    # coordinate viewspace dei pixel visibili
+    points_view = render_out["custom_viewspace_points"][visible_gaussians]
+    x = points_view[:, 0]
+    y = points_view[:, 1]
+
+    x_pix = torch.clamp(x.round().long(), 0, W_lr - 1)
+    y_pix = torch.clamp(y.round().long(), 0, H_lr - 1)
+
+    # residuo per le gaussiane visibili, prendendo il primo batch [0, :, :]
+    residuals_vis = res_map_norm[0, y_pix, x_pix]
+    residuals_vis_min = residuals_vis.min()
+    residuals_vis_max = residuals_vis.max()
+    residuals_vis_norm = (residuals_vis - residuals_vis_min) / (residuals_vis_max - residuals_vis_min + 1e-8)
+
+    # numero totale di gaussiane
+    N = gaussians.get_xyz.shape[0]
+
+    # inizializza residui a zero per tutte le gaussiane
+    residuals_all = torch.zeros(N, device=device)
+
+    # assegna i residui solo alle gaussiane visibili
+    residuals_all[visible_gaussians] = residuals_vis_norm
+
+    # punti 3D di tutte le gaussiane
+    points3D = gaussians.get_xyz
+
+    # indice della gaussiana
+    ids = torch.arange(N, device=device)
+
+    # tensore finale: (x, y, z, residuo, id)
+    gaussians_residual = torch.cat([points3D, residuals_all.unsqueeze(1), ids.unsqueeze(1)], dim=1)
+
+    return gaussians_residual
+
+### VISUALIZATION ##
+def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False):    
     print("Generating video")
+    test_cameras = scene.getTestCameras()
     frames = []
-    test_cameras = scene.getTrainCameras()
-    skip = 0
+    if len(test_cameras) == 0:
+        test_cameras = scene.getTrainCameras()
+        test_cameras = test_cameras[::13] # prendiamo 1 ogni 13
 
     for viewpoint_cam in test_cameras:
-        skip += 1
-        if skip % 13 != 0:
-            continue        
         
         # Render della scena
         render_np = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, scale_factor=scale_factor)
@@ -354,9 +544,9 @@ def generate_rotation_video(gaussians, scene, pipe, bg, model, USE_CUSTOM_MODEL,
 
         ### UPSCALE FUNC ####
         if USE_CUSTOM_MODEL:
-            result_cnn = upscale_function(image, depth_map, model)
-            image = result_cnn["image"]
-            residuals_map = result_cnn["residuals_map"]  # shape: [1,H,W]
+            upscale_result = upscale_function(render_np, gaussians, viewpoint_cam, scale_factor, original_size, model)
+            image = upscale_result["image"]
+            residuals_map = upscale_result["residuals_map"]  # shape: [1,H,W]
 
             if show_residuals:
                 # 1 canale, espandi a 3
@@ -496,164 +686,293 @@ def visualize_gradient(render_pkg, tangent=False, sample_step=10, vector_scale=1
         plt.savefig(f"output_saved/tangent_with_vectors.png", dpi=300)
     plt.close()
 
-def generate_tangent_field(render_pkg, gaussians, camera, sample_step=1, vector_scale=1.0):
+def generate_tangent_field(render_pkg, gaussians, camera, tangent=False, sample_step=10, vector_scale=1.0):
     viewspace_points = render_pkg["custom_viewspace_points"]
-    
     image = render_pkg["render"]
+    depth_map = render_pkg["depth"]
     H, W = image.shape[-2:]
-    
-    visibility_filter = render_pkg["visibility_filter"]
 
-    # 1. Filtriamo le Gaussiane: solo quelle visibili e campionate
+    visibility_filter = render_pkg["visibility_filter"]
     indices = torch.where(visibility_filter)[0]
     if len(indices) == 0:
         print("Nessuna gaussiana visibile trovata per il plot.")
         return
 
-    # 2. Recupera punti 2D (già proiettati in fase di rendering) e tangenti 3D
-    points_2d = viewspace_points[indices][::sample_step].cpu().detach()
-    print(points_2d.min(dim=0), points_2d.max(dim=0))
-    t_3d = gaussians._tangent[indices][::sample_step].cpu().detach() # Supponendo sia [N, 3]
-    w = torch.zeros(t_3d.shape[0], 1)
-    t_4d = torch.cat([t_3d, w], dim=1)  # [N,4]
-    
-    # 3. Trasformiamo le tangenti 3D nello spazio camera
-    # Usiamo solo la parte di rotazione della world_view_transform
-    # Nota: le matrici in Gaussian Splatting sono spesso trasposte [4, 4]
-    P = camera.full_proj_transform.cpu().detach()
-    V = camera.world_view_transform.cpu().detach()
-    
-    # Moltiplicazione:
-    #t_proj = t_4d @ V
-    #t_view = t_proj @ P
-    #t_view = (P @ V @ t_4d.T).T # [N,4]
+    points_2d = viewspace_points[indices].detach().cpu()
+    t_3d = gaussians._tangent[indices].detach().cpu()
+
+    V = camera.world_view_transform.detach().cpu()
     t_view = (V[:3, :3] @ t_3d.T).T
 
-    #norm = np.linalg.norm(t_view, axis=1, keepdims=True)
-    #t_view = t_view / (norm + 1e-8)  # Avoid division by zero
-    print(t_view)
-    
-    # 3. Estraiamo solo le componenti X e Y per la proiezione "semplice"
-    # Nota: Invertiamo ty se l'asse Y dell'immagine è invertito rispetto allo spazio camera
-    tx = t_view[:, 0]
-    ty = -t_view[:, 1] # Invertiamo per matchare l'asse Y dei pixel
+    if not tangent:
+        tx = t_view[:, 0]
+        ty = -t_view[:, 1]
+    else:
+        tx = -t_view[:, 1]
+        ty = -t_view[:, 0]
+    t_xy = torch.stack([tx, ty], dim=1)
 
-    norm = torch.sqrt(tx**2 + ty**2).cpu().numpy()
-    scale = np.max(norm) + 1e-8
-    tx = tx / scale
-    ty = ty / scale
+    pixels = torch.round(points_2d[:, :2]).long()
+    pixels[:, 0] = torch.clamp(pixels[:, 0], 0, W - 1)
+    pixels[:, 1] = torch.clamp(pixels[:, 1], 0, H - 1)
 
-    # Coordinate pixel
-    x = points_2d[:, 0]
-    y = points_2d[:, 1]
+    # griglia
+    grid_W = (W + sample_step - 1) // sample_step
+    grid_H = (H + sample_step - 1) // sample_step
 
-    # Visualizzazione
+    cell_x = torch.div(pixels[:, 0], sample_step, rounding_mode='floor')
+    cell_y = torch.div(pixels[:, 1], sample_step, rounding_mode='floor')
+
+    # tensori accumulo
+    t_sum = torch.zeros((grid_W, grid_H, 2))
+    count = torch.zeros((grid_W, grid_H, 1))
+
+    # accumulo
+    for i in range(t_xy.shape[0]):
+        cx = cell_x[i]
+        cy = cell_y[i]
+        t_sum[cx, cy] += t_xy[i]
+        count[cx, cy] += 1
+
+    # media
+    t_mean = t_sum / (count + 1e-8)
+
+    # flatten per plotting
+    cx, cy = torch.meshgrid(torch.arange(grid_W), torch.arange(grid_H), indexing='ij')
+
+    x = (cx * sample_step + sample_step // 2).reshape(-1).numpy()
+    y = (cy * sample_step + sample_step // 2).reshape(-1).numpy()
+
+    t_mean_flat = t_mean.reshape(-1, 2)
+
+    # normalizzazione globale
+    norms = torch.norm(t_mean_flat, dim=1, keepdim=True)
+    max_norm = torch.max(norms)
+    t_mean_flat = t_mean_flat / (max_norm + 1e-8)
+
+    tx = t_mean_flat[:, 0].numpy()
+    ty = t_mean_flat[:, 1].numpy()
+
     plt.figure(figsize=(10,10))
-    img_disp = image.cpu().permute(1,2,0).numpy()
-    plt.imshow(img_disp)
-    
-    # Usiamo quiver per disegnare i vettori proiettati
-    plt.quiver(x, y, tx, ty, 
-                color='red', 
-                angles='xy', 
-                scale_units='xy', 
-                width=0.002,
-                scale=vector_scale)
-    
+    img_disp = image.detach().cpu().permute(1,2,0).numpy()
+
+    luminance = (
+        0.2126 * img_disp[..., 0] +
+        0.7152 * img_disp[..., 1] +
+        0.0722 * img_disp[..., 2]
+    )
+
+    plt.imshow(luminance, cmap='gray')
+
+    # --- DEPTH SU GRIGLIA ---
+    depth = depth_map[0].detach().cpu()
+
+    # accumulo depth per cella
+    depth_sum = torch.zeros((grid_W, grid_H, 1))
+    depth_count = torch.zeros((grid_W, grid_H, 1))
+
+    for i in range(pixels.shape[0]):
+        cx = cell_x[i]
+        cy = cell_y[i]
+        px = pixels[i, 0]
+        py = pixels[i, 1]
+
+        d = depth[py, px]  # attenzione: y prima di x
+        depth_sum[cx, cy] += d
+        depth_count[cx, cy] += 1
+
+    depth_mean = depth_sum / (depth_count + 1e-8)
+
+    # flatten
+    depth_flat = depth_mean.reshape(-1)
+
+    # normalizzazione [0,1]
+    d_min = torch.min(depth_flat)
+    d_max = torch.max(depth_flat)
+    depth_norm = (depth_flat - d_min) / (d_max - d_min + 1e-8)
+
+    # inverti: vicino = più luminoso
+    depth_inv = 1.0 - depth_norm
+
+    plt.quiver(
+        x, y, tx, ty,
+        depth_inv.numpy(),  # colore per vettore
+        cmap='Reds',        # oppure 'viridis', 'plasma', ecc.
+        angles='xy',
+        scale_units='xy',
+        width=0.002,
+        scale=vector_scale
+    )
+
     plt.axis('off')
     plt.tight_layout()
-    plt.savefig("output_saved/gradient.png", dpi=300)
+    if not tangent:
+        plt.savefig("output_saved/gradient_bicycle.png", dpi=300)
+    else:
+        plt.savefig("output_saved/tangent_bicycle.png", dpi=300)
     plt.close()
 
-def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balance=0.5):
-    device = residuals_map.device
-    H_hr, W_hr = residuals_map.shape[1:]
-    H_lr, W_lr = render_out["depth"].shape[1:]
+def visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, tangent=False, sample_step=10, vector_scale=1.0):
+    viewspace_points = render_pkg["custom_viewspace_points"]
+    image = render_pkg["render"]
+    depth_map = render_pkg["depth"]
+    H, W = image.shape[-2:]
 
-    # ridimensionamento residui HR -> LR mantenendo batch
-    residuals_lr = F.interpolate(residuals_map.unsqueeze(0), size=(H_lr, W_lr), mode="bilinear", align_corners=False).squeeze(0)
+    visibility_filter = render_pkg["visibility_filter"]
+    indices = torch.where(visibility_filter)[0]
+    if len(indices) == 0:
+        print("Nessuna gaussiana visibile trovata per il plot.")
+        return
 
-    # normalizzazione lungo le dimensioni spaziali
-    residuals_min = residuals_lr.amin(dim=(1, 2), keepdim=True)
-    residuals_max = residuals_lr.amax(dim=(1, 2), keepdim=True)
-    residuals_norm = (residuals_lr - residuals_min) / (residuals_max - residuals_min + 1e-8)
+    points_2d = viewspace_points[indices].detach().cpu()
+    t_3d = gaussians._tangent[indices].detach().cpu()
 
-    # normalizzazione depth mantenendo batch
-    depth_full = render_out["depth"]
-    depth_min = depth_full.amin(dim=(1, 2), keepdim=True)
-    depth_max = depth_full.amax(dim=(1, 2), keepdim=True)
-    depth_norm = (depth_full - depth_min) / (depth_max - depth_min + 1e-8)
+    V = viewpoint_cam.world_view_transform.detach().cpu()
+    t_view = (V[:3, :3] @ t_3d.T).T
 
-    # combinazione residual + depth mantenendo batch
-    res_map = (depth_balance * residuals_norm) + ((1 - depth_balance) * depth_norm)
-    res_map_min = res_map.amin(dim=(1, 2), keepdim=True)
-    res_map_max = res_map.amax(dim=(1, 2), keepdim=True)
-    res_map_norm = (res_map - res_map_min) / (res_map_max - res_map_min + 1e-8)
+    if not tangent:
+        tx = t_view[:, 0]
+        ty = -t_view[:, 1]
+    else:
+        tx = -t_view[:, 1]
+        ty = -t_view[:, 0]
+    t_xy = torch.stack([tx, ty], dim=1)
 
-    # gaussiane visibili
-    visible_gaussians = render_out["visibility_filter"].squeeze(1)
+    pixels = torch.round(points_2d[:, :2]).long()
+    pixels[:, 0] = torch.clamp(pixels[:, 0], 0, W - 1)
+    pixels[:, 1] = torch.clamp(pixels[:, 1], 0, H - 1)
 
-    # coordinate viewspace dei pixel visibili
-    points_view = render_out["custom_viewspace_points"][visible_gaussians]
-    x = points_view[:, 0]
-    y = points_view[:, 1]
+    # griglia
+    grid_W = (W + sample_step - 1) // sample_step
+    grid_H = (H + sample_step - 1) // sample_step
 
-    x_pix = torch.clamp(x.round().long(), 0, W_lr - 1)
-    y_pix = torch.clamp(y.round().long(), 0, H_lr - 1)
+    cell_x = torch.div(pixels[:, 0], sample_step, rounding_mode='floor')
+    cell_y = torch.div(pixels[:, 1], sample_step, rounding_mode='floor')
 
-    # residuo per le gaussiane visibili, prendendo il primo batch [0, :, :]
-    residuals_vis = res_map_norm[0, y_pix, x_pix]
-    residuals_vis_min = residuals_vis.min()
-    residuals_vis_max = residuals_vis.max()
-    residuals_vis_norm = (residuals_vis - residuals_vis_min) / (residuals_vis_max - residuals_vis_min + 1e-8)
+    # tensori accumulo
+    t_sum = torch.zeros((grid_W, grid_H, 2))
+    count = torch.zeros((grid_W, grid_H, 1))
 
-    # numero totale di gaussiane
-    N = gaussians.get_xyz.shape[0]
+    # accumulo
+    for i in range(t_xy.shape[0]):
+        cx = cell_x[i]
+        cy = cell_y[i]
+        t_sum[cx, cy] += t_xy[i]
+        count[cx, cy] += 1
 
-    # inizializza residui a zero per tutte le gaussiane
-    residuals_all = torch.zeros(N, device=device)
+    # media
+    t_mean = t_sum / (count + 1e-8)
 
-    # assegna i residui solo alle gaussiane visibili
-    residuals_all[visible_gaussians] = residuals_vis_norm
+    # flatten per plotting
+    cx, cy = torch.meshgrid(torch.arange(grid_W), torch.arange(grid_H), indexing='ij')
 
-    # punti 3D di tutte le gaussiane
-    points3D = gaussians.get_xyz
+    x = (cx * sample_step + sample_step // 2).reshape(-1).numpy()
+    y = (cy * sample_step + sample_step // 2).reshape(-1).numpy()
 
-    # indice della gaussiana
-    ids = torch.arange(N, device=device)
+    t_mean_flat = t_mean.reshape(-1, 2)
 
-    # tensore finale: (x, y, z, residuo, id)
-    gaussians_residual = torch.cat([points3D, residuals_all.unsqueeze(1), ids.unsqueeze(1)], dim=1)
+    # normalizzazione globale
+    norms = torch.norm(t_mean_flat, dim=1, keepdim=True)
+    max_norm = torch.max(norms)
+    t_mean_flat = t_mean_flat / (max_norm + 1e-8)
 
-    return gaussians_residual
+    tx = t_mean_flat[:, 0].numpy()
+    ty = t_mean_flat[:, 1].numpy()
 
-def compute_color_gradient(image):
-    """
-    image: tensor (B, 3, H, W)
-    ritorna: tensor (B, 1, H, W) gradiente combinato dei colori
-    """
-    # kernel Sobel per gradiente orizzontale e verticale
-    sobel_x = torch.tensor([[1, 0, -1],
-                            [2, 0, -2],
-                            [1, 0, -1]], dtype=torch.float32).view(1,1,3,3)
-    sobel_y = torch.tensor([[1, 2, 1],
-                            [0, 0, 0],
-                            [-1, -2, -1]], dtype=torch.float32).view(1,1,3,3)
+    plt.figure(figsize=(10,10))
+    img_disp = viewpoint_cam.original_image.detach().cpu().permute(1,2,0).numpy()
+    plt.imshow(img_disp)
     
-    sobel_x = sobel_x.to(image.device)
-    sobel_y = sobel_y.to(image.device)
-    
-    grads = []
-    for c in range(3):
-        channel = image[:, c:c+1, :, :]
-        gx = F.conv2d(channel, sobel_x, padding=1)
-        gy = F.conv2d(channel, sobel_y, padding=1)
-        grad = torch.sqrt(gx**2 + gy**2 + 1e-6)
-        grads.append(grad)
-    
-    # combinazione dei tre canali in un singolo gradiente (media)
-    grad_combined = torch.mean(torch.stack(grads, dim=0), dim=0)
-    return grad_combined  # (B,1,H,W)
+    # --- espansione a risoluzione immagine ---
+    t_dense = torch.zeros((H, W, 2))
+
+    for i in range(H):
+        for j in range(W):
+            cx = j // sample_step
+            cy = i // sample_step
+
+            cx = min(cx, grid_W - 1)
+            cy = min(cy, grid_H - 1)
+
+            t_dense[i, j] = t_mean[cx, cy]
+
+    # normalizzazione globale dei vettori
+    norms = torch.norm(t_dense, dim=2, keepdim=True)
+    t_dense = t_dense / (norms.max() + 1e-8)
+
+    # estrazione componenti per quiver
+    ys, xs = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
+
+    x = xs.reshape(-1).numpy()
+    y = ys.reshape(-1).numpy()
+
+    tx = t_dense[..., 0].reshape(-1).numpy()
+    ty = t_dense[..., 1].reshape(-1).numpy()
+
+    plt.quiver(
+        x, y,
+        tx, ty,
+        color='red',
+        angles='xy',
+        scale_units='xy',
+        scale=vector_scale,
+        width=0.001
+    )
+
+    plt.axis('off')
+    plt.tight_layout()
+    if not tangent:
+        plt.savefig("output_saved/gradient_hr.png", dpi=300)
+    else:
+        plt.savefig("output_saved/tangent_hr.png", dpi=300)
+    plt.close()
+
+### METRICHE ###
+from skimage.metrics import structural_similarity as ssim_fn
+import lpips
+
+lpips_fn = lpips.LPIPS(net='vgg').cuda().eval()
+
+def compute_metrics(image, gt):
+    # image, gt: [3, H, W] in [0,1]
+
+    mse = torch.mean((image - gt) ** 2)
+    psnr = -10.0 * torch.log10(mse)
+
+    # conversione per skimage: [H, W, C] e CPU numpy
+    image_np = image.detach().cpu().permute(1, 2, 0).numpy()
+    gt_np = gt.detach().cpu().permute(1, 2, 0).numpy()
+
+    ssim_val = ssim_fn(image_np, gt_np, data_range=1.0, channel_axis=2)
+
+    lpips_val = lpips_fn(image.unsqueeze(0), gt.unsqueeze(0)).item()
+
+    return psnr.item(), ssim_val.item(), lpips_val
+
+def evaluate_dataset(scene, render_func, pipe, background, USE_CUSTOM_MODEL):
+    psnr_list = []
+    ssim_list = []
+    lpips_list = []
+
+    # tipicamente scene.getTestCameras() nel repo 3DGS
+    test_cameras = scene.getTestCameras()
+    print(test_cameras)
+
+    for cam in tqdm(test_cameras, desc="Evaluating"):
+        render_pkg = render_func(cam, scene.gaussians, pipe, background, USE_CUSTOM_MODEL)
+        image = render_pkg["render"]
+        gt_image = cam.original_image.cuda()
+
+        psnr, ssim, lpips_val = compute_metrics(image, gt_image)
+
+        psnr_list.append(psnr)
+        ssim_list.append(ssim)
+        lpips_list.append(lpips_val)
+
+    print("---- Evaluation Results ----")
+    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}")
+    print(f"SSIM: {sum(ssim_list)/len(ssim_list):.4f}")
+    print(f"LPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
 
 if __name__ == "__main__":
     # Set up command line argument parser

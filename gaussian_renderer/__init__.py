@@ -156,7 +156,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         grad_x = torch.sign(grad_x) * grad_x.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
         grad_y = torch.sign(grad_y) * grad_y.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
 
-        # Tangente ortogonale al gradiente
+        # Tangente ortogonale al gradiente (non ancora vero)
         tangent = torch.cat([grad_x, grad_y], dim=1)  # [1,2,H,W]
         tangent = tangent / (torch.norm(tangent, dim=1, keepdim=True) + 1e-8)  # normalizzazione
 
@@ -174,17 +174,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
         # Trasformiamo da view space a world space
         tangent_world = torch.inverse(raster_settings.viewmatrix[:3, :3]) @ tangent_clip.T  # [H*W, 3]
-        #tangent_world = inv_view[:3, :3] @ tangent_clip  # [3,H*W], solo rotazione
-        #inv_view = torch.inverse(raster_settings.viewmatrix).cuda()
-
-        # Inversa della proiezione per passare a view space
-        #inv_proj = torch.inverse(raster_settings.projmatrix).cuda()
-        #tangent_world = torch.inverse(raster_settings.projmatrix) @ tangent_world # [H*W, 4]
         tangent_world = tangent_world.T #[:3, :].T  # scartiamo w [N, 3]
-        
-        # Normalizzazione
-        #tangent_world = tangent_world / (torch.norm(tangent_world, dim=0, keepdim=True) + 1e-8)
-        #tangent_world = tangent_world.T.view(H, W, 3)  # [H,W,3]
 
         #### TERZA PARTE: NORMALIZZAZIONE E ALPHA BLENDING DELLE TANGENTI VISIBILI ####
         # Ottieni coordinate pixel delle gaussiane attive
@@ -205,28 +195,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
         # Alpha blending solo sulle gaussiane attive
         updated_tangent = pc._tangent.clone()
-        alpha = 0.1
-        
-        #print("Vettore pre view: ", tangent_clip[active_idx[0]])
-        #print("Vettore post view: ", tangent_world[active_idx[0]])
-        #print("Vettore corrente: ", updated_tangent[active_idx[0]])
-        #print("Gradiente: ", tangent_new_active[0])
-        
+        alpha = 0.1  
         updated_tangent[active_idx] = (1 - alpha) * pc._tangent[active_idx] + alpha * tangent_new_active
-        
-        #print("Vettore risultante: ", updated_tangent[active_idx[0]])
-        #t_4d = torch.cat([updated_tangent[active_idx[0]], torch.zeros(1, device=updated_tangent.device)])
-        #P = raster_settings.projmatrix
-        #V = raster_settings.viewmatrix
-        #R = V[:3, :3]
-        #vettore = updated_tangent[active_idx[0]]
-        #vettore_locale = (R @ vettore.T).T
-        #print(R)
-        #print(f"Vettore locale: {vettore_locale.detach().cpu().numpy().round(5)}")
-        #print(f"Vettore mondiale: {(torch.inverse(R) @ vettore_locale.T).T.detach().cpu().numpy().round(5)}")
-        #print("-------------------")
-        
-        pc._tangent = updated_tangent
+        pc._tangent = updated_tangent.detach()
         # ============================================ #
     
     out = {
