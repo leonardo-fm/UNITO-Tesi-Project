@@ -138,6 +138,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #### UPSCALE FUNC ####
             upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model)
             image = upscale_result["image"]
+            residuals_map = upscale_result["residuals_map"]
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -148,8 +149,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         gt_image = viewpoint_cam.original_image.cuda()
 
         Ll1 = l1_loss(sr_image, gt_image)
-        if USE_CUSTOM_MODEL:
-            residual_map = upscale_result["residuals_map"]
 
         #if (USE_CUSTOM_MODEL): # refuso di quando facevo compressed sensing
         #    mask = torch.rand(viewpoint_cam.original_image.shape[-2:]) < 0.05
@@ -232,7 +231,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians_residual = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance) if USE_CUSTOM_MODEL else None
+                    gaussians_residual = compute_gaussian_residual(residuals_map, render_pkg, gaussians, depth_balance=depth_balance) if USE_CUSTOM_MODEL else None
                     gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
 
                 if reset_opacity:
@@ -321,8 +320,8 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
 def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model):
     ##### UPSCALE #####
     #result = cnn_upscale(render_pkg, model)
-    #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
-    result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
+    result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
+    #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     return result
 
 def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
@@ -349,8 +348,8 @@ def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
 
     return {"image": image_hr, "residuals_map": residuals_map}
 
-def tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size):
-    alpha = 2
+def tangent_upscale_first_order(render_pkg, gaussians, camera, scale_factor, original_size):
+    alpha = 1
 
     # immagine low-res [C,H,W]
     image_lr = render_pkg["render"]  
@@ -399,6 +398,104 @@ def tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size):
 
     # residual (quanto il gradiente modifica il valore)
     residuals_map = (gx_sample * dx.unsqueeze(0) + gy_sample * dy.unsqueeze(0)).abs()
+    
+    # normalization
+    min_val = residuals_map.min()
+    max_val = residuals_map.max()
+
+    residuals_map = (residuals_map - min_val) / (max_val - min_val + 1e-8)
+
+    return {"image": image_hr, "residuals_map": residuals_map}
+
+def tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size):
+    alpha = 1.0
+    image_lr = render_pkg["render"]  # [C,H,W]
+    C, H, W = image_lr.shape
+    Hh, Wh = original_size
+    device = image_lr.device
+
+    # gaussiane visibili
+    visible = render_pkg["visibility_filter"].squeeze(1)
+    points_view = render_pkg["custom_viewspace_points"][visible]  # [N,3]
+    xy = points_view[:, :2]  # [N,2]
+    N = xy.shape[0]
+
+    # gradiente 3D proiettato sul piano
+    grad_map = build_gradient_map(render_pkg, gaussians, camera)
+    gx = grad_map[..., 0]
+    gy = grad_map[..., 1]
+
+    # estrai gradiente alle posizioni delle gaussiane
+    x_idx = xy[:, 0].long().clamp(0, W-1)
+    y_idx = xy[:, 1].long().clamp(0, H-1)
+    gx_i = gx[y_idx, x_idx]  # [N]
+    gy_i = gy[y_idx, x_idx]  # [N]
+
+    # colore LR alle posizioni delle gaussiane
+    color_i = image_lr[:, y_idx, x_idx]  # [C,N]
+
+    # footprint radius (in pixel LR)
+    r = 1.0
+
+    # costruzione offset HR per ogni gaussiana
+    scale = scale_factor
+    x_hr = (xy[:, 0] * scale).unsqueeze(1)  # [N,1]
+    y_hr = (xy[:, 1] * scale).unsqueeze(1)  # [N,1]
+
+    # costruzione finestra HR locale
+    window = torch.arange(-r*scale, r*scale+1, device=device)
+    wx, wy = torch.meshgrid(window, window, indexing='ij')
+    wx = wx.flatten().unsqueeze(0)  # [1, K]
+    wy = wy.flatten().unsqueeze(0)  # [1, K]
+    K = wx.shape[1]                  # numero di elementi nella finestra HR
+
+    # posizioni HR assolute
+    xs_hr = (x_hr + wx).long()  # [N,K]
+    ys_hr = (y_hr + wy).long()  # [N,K]
+    xs_hr = xs_hr.clamp(0, Wh-1)
+    ys_hr = ys_hr.clamp(0, Hh-1)
+
+    # offset in pixel LR
+    dx = (xs_hr.float()/scale - xy[:, 0].unsqueeze(1))  # [N,K]
+    dy = (ys_hr.float()/scale - xy[:, 1].unsqueeze(1))  # [N,K]
+
+    # correzione tangente
+    tangent = alpha * (gx_i.unsqueeze(1) * dx + gy_i.unsqueeze(1) * dy)  # [N,K]
+
+    # peso gaussiano
+    dist2 = dx**2 + dy**2
+    weight = torch.exp(-dist2 / (2*r**2))  # [N,K]
+
+    # contributi colore HR
+    contrib = color_i.unsqueeze(2) + tangent.unsqueeze(0)  # [C,N,K]
+
+    # flatten per scatter_add
+    xs_flat = xs_hr.flatten()
+    ys_flat = ys_hr.flatten()
+    weight_flat = weight.flatten()
+    tangent_flat = tangent.flatten()
+    contrib_flat = contrib.permute(1,0,2).reshape(N*C, -1)  # [N*C, K]
+    ys_flat_repeat = ys_flat.repeat(C)
+    xs_flat_repeat = xs_flat.repeat(C)
+    channel_idx = torch.arange(C, device=device).unsqueeze(1).repeat(1,N*K).flatten()
+
+    # inizializzazione output
+    image_hr = torch.zeros((C,Hh,Wh), device=device)
+    residuals_map = torch.zeros((Hh,Wh), device=device)
+    weight_map = torch.zeros((Hh,Wh), device=device)
+
+    # scatter_add contributi
+    image_hr.index_put_((channel_idx, ys_flat_repeat, xs_flat_repeat),
+                        contrib_flat.flatten() * weight_flat.repeat(C), accumulate=True)
+    residuals_map.index_put_((ys_flat_repeat[:N*K], xs_flat_repeat[:N*K]),
+                             (tangent_flat * weight_flat).repeat(1), accumulate=True)
+    weight_map.index_put_((ys_flat, xs_flat), weight_flat, accumulate=True)
+
+    # normalizzazione
+    mask = weight_map > 0
+    for c in range(C):
+        image_hr[c, mask] /= weight_map[mask]
+    residuals_map[mask] /= weight_map[mask]
 
     return {"image": image_hr, "residuals_map": residuals_map}
 
@@ -523,7 +620,6 @@ def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balanc
 
     # tensore finale: (x, y, z, residuo, id)
     gaussians_residual = torch.cat([points3D, residuals_all.unsqueeze(1), ids.unsqueeze(1)], dim=1)
-
     return gaussians_residual
 
 ### VISUALIZATION ##
@@ -549,12 +645,12 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
             residuals_map = upscale_result["residuals_map"]  # shape: [1,H,W]
 
             if show_residuals:
-                # 1 canale, espandi a 3
-                residuals_map_rgb = residuals_map.repeat(3, 1, 1)
+                # normalizzazione globale
+                residuals_norm = residuals_map / (residuals_map.max() + 1e-8)
                 
                 # funzione esponenziale: enfatizza residui alti
                 gamma = 3.0  # più alto gamma, più solo residui grandi diventano rossi
-                residuals_scaled = residuals_map ** gamma
+                residuals_scaled = residuals_norm ** gamma
 
                 # crea maschera rossa
                 red_mask = torch.zeros_like(image)
@@ -973,6 +1069,17 @@ def evaluate_dataset(scene, render_func, pipe, background, USE_CUSTOM_MODEL):
     print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}")
     print(f"SSIM: {sum(ssim_list)/len(ssim_list):.4f}")
     print(f"LPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
+
+def stats(obj):
+    min_val = obj.min()
+    max_val = obj.max()
+    mean_val = obj.mean()
+    var_val = obj.var()
+
+    print(f"{str(obj)} stats - min:", min_val.item(),
+        "max:", max_val.item(),
+        "mean:", mean_val.item(),
+        "var:", var_val.item())
 
 if __name__ == "__main__":
     # Set up command line argument parser
