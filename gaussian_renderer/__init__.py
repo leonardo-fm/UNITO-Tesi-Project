@@ -13,7 +13,6 @@ import torch
 import torch.nn.functional as F
 import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
-from gsplat import project_gaussians_2d_scale_rot, rasterize_gaussians_sum
 from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh
 
@@ -127,19 +126,6 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         custom_screenspace_points = torch.stack([x_pix, y_pix, points_world[:,2]], dim=1)  # [N,3] !!!OCCHIO LA PROFONDITÀ È GLOBALE! QUINDI NON È CORRETTA LOCALMENTE!!!
         # ============================================ #
 
-        # ============================================ #
-        # calcoliamo la cov2D partendo dai valori e di conseguenza creiamo il pacchetto necessario per image-gs
-        if pipe.compute_cov3D_python:
-            cov3D = cov3D_precomp
-        else:
-            cov3D = build_cov3D(scales, rotations)
-
-        focal_x = raster_settings.image_width / (2.0 * tanfovx)
-        focal_y = raster_settings.image_height / (2.0 * tanfovy)
-
-        cov2D = compute_cov2D(means3D, focal_x, focal_y, tanfovx, tanfovy, cov3D, viewpoint_camera.world_view_transform)
-        # ============================================ #
-
     # Apply exposure to rendered image (training only)
     if use_trained_exp:
         exposure = pc.get_exposure_from_name(viewpoint_camera.image_name)
@@ -149,7 +135,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     # They will be excluded from value updates used in the splitting criteria.
     rendered_image = rendered_image.clamp(0, 1)
 
-    if USE_CUSTOM_MODEL:
+    if False: # USE_CUSTOM_MODEL
         # ============================================ #
         #### PRIMA PARTE: GENERARE TANGENTI AL GRADIENTE PER OGNI PIXEL ####   
         # Assicuriamoci che l'immagine abbia dimensione [1,C,H,W]
@@ -214,149 +200,13 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         pc._tangent = updated_tangent.detach()
         # ============================================ #
     
-    image_gs_data = {
-        "means2D": means2D,
-        "cov2D": cov2D
-    }
-
     out = {
         "render": rendered_image,
         "custom_viewspace_points": custom_screenspace_points if USE_CUSTOM_MODEL else None,
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,
-        "depth": depth_image,
-        "image_gs_data": image_gs_data
+        "depth": depth_image
         }
 
     return out
-
-def build_cov3D(scales, rotations):
-    # scales: [N,3]
-    # rotations: [N,4] quaternion
-
-    R = quat_to_rotmat(rotations)              # [N,3,3]
-    S = torch.zeros(R.shape[0], 3, 3, device=scales.device)
-    S[:,0,0] = scales[:,0] ** 2
-    S[:,1,1] = scales[:,1] ** 2
-    S[:,2,2] = scales[:,2] ** 2
-
-    Sigma3D = R @ S @ R.transpose(-1, -2)
-    return Sigma3D
-
-def quat_to_rotmat(q):
-    # q: [N,4] (w, x, y, z)
-    w, x, y, z = q[:,0], q[:,1], q[:,2], q[:,3]
-
-    ww, xx, yy, zz = w*w, x*x, y*y, z*z
-    wx, wy, wz = w*x, w*y, w*z
-    xy, xz, yz = x*y, x*z, y*z
-
-    R = torch.stack([
-        torch.stack([ww+xx-yy-zz, 2*(xy-wz),     2*(xz+wy)], dim=-1),
-        torch.stack([2*(xy+wz),     ww-xx+yy-zz,  2*(yz-wx)], dim=-1),
-        torch.stack([2*(xz-wy),     2*(yz+wx),    ww-xx-yy+zz], dim=-1),
-    ], dim=-2)
-
-    return R
-
-def compute_cov2D(mean, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix):
-    """
-    mean:     [N,3]
-    cov3D:    [N,3,3]
-    viewmatrix: [4,4] o [N,4,4]
-    """
-
-    # se viewmatrix è unica per batch
-    if viewmatrix.dim() == 2:
-        viewmatrix = viewmatrix.unsqueeze(0).expand(mean.shape[0], -1, -1)
-
-    # transformPoint4x3
-    mean_h = torch.cat([mean, torch.ones((mean.shape[0], 1), device=mean.device, dtype=mean.dtype)], dim=1)
-
-    t = (viewmatrix @ mean_h.unsqueeze(-1)).squeeze(-1)
-
-    x, y, z = t[:, 0], t[:, 1], t[:, 2]
-
-    # clamp perspective domain (EWA correction)
-    limx = 1.3 * tan_fovx
-    limy = 1.3 * tan_fovy
-
-    txz = x / z
-    tyz = y / z
-
-    x = torch.clamp(txz, -limx, limx) * z
-    y = torch.clamp(tyz, -limy, limy) * z
-
-    # Jacobian J
-    J = torch.zeros((mean.shape[0], 3, 3), device=mean.device, dtype=mean.dtype)
-
-    J[:, 0, 0] = focal_x / z
-    J[:, 0, 2] = -(focal_x * x) / (z * z)
-
-    J[:, 1, 1] = focal_y / z
-    J[:, 1, 2] = -(focal_y * y) / (z * z)
-
-    # W matrix (camera rotation)
-    W = viewmatrix[:, :3, :3]
-
-    # T = W @ J
-    T = torch.matmul(W, J)
-
-    # Vrk (3D covariance)
-    Vrk = cov3D
-
-    # cov = T^T * Vrk^T * T
-    cov = torch.matmul(T.transpose(-1, -2),
-           torch.matmul(Vrk.transpose(-1, -2), T))
-
-    # return compressed 2D covariance (xx, xy, yy)
-    cov2d = torch.stack([
-        cov[:, 0, 0],
-        cov[:, 0, 1],
-        cov[:, 1, 1]
-    ], dim=-1)
-
-    return cov2d
-
-def in_frustum(mean, viewmatrix, z_thresh=0.2):
-    """
-    mean: [N,3]
-    viewmatrix: [4,4] o [N,4,4]
-    """
-
-    if viewmatrix.dim() == 2:
-        viewmatrix = viewmatrix.unsqueeze(0).expand(mean.shape[0], -1, -1)
-
-    mean_h = torch.cat(
-        [mean, torch.ones((mean.shape[0], 1), device=mean.device, dtype=mean.dtype)],
-        dim=1
-    )
-
-    # p_view = transformPoint4x3
-    p_view = torch.bmm(
-        viewmatrix[:, :3, :4],
-        mean_h.unsqueeze(-1)
-    ).squeeze(-1)
-
-    # frustum condition (identica al C++)
-    mask = p_view[:, 2] > z_thresh
-
-    return mask, p_view
-
-def render2D(model_2d, H, W, pipe=None, bg=None, separate_sh=False):
-    xy = model_2d.xy
-    scale = model_2d.scale
-    rot = model_2d.rotation
-    feat = model_2d.color
-    opacity = model_2d.opacity
-
-    tile_bounds = ((W + 15)//16, (H + 15)//16, 1)
-
-    xy2d, radii, conics, num_tiles = project_gaussians_2d_scale_rot(xy, scale, rot, H, W, tile_bounds)
-
-    img = rasterize_gaussians_sum(xy2d, radii, conics, num_tiles, feat, H, W, 16, 16, True)
-
-    img = img.view(1, H, W, feat.shape[-1]).permute(0, 3, 1, 2).contiguous()
-
-    return {"render": img.squeeze(0)}

@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 from random import randint
 from utils.loss_utils import l1_loss, ssim
-from gaussian_renderer import render, render2D, network_gui
+from gaussian_renderer import render, network_gui
 import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state, get_expon_lr_func
@@ -87,7 +87,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 8 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:]
-    model = cnn_model.ProgressiveCNN_HR_SR(in_channels=4, num_features=8, num_blocks=2, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
+    model = None #cnn_model.ProgressiveCNN_HR_SR(in_channels=4, num_features=8, num_blocks=2, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
     print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}")
@@ -134,12 +134,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
-
-        ### Render 2D ###
-        #if iteration == 100:
-        #    model_2D = build_2d_training_state(gaussians, render_pkg["image_gs_data"])
-        #    a = train_single_view_2d(model_2D, pipe, bg, viewpoint_cam.original_image.cuda())
-        ### ========= ###
 
         if (USE_CUSTOM_MODEL):
             #### UPSCALE FUNC ####
@@ -224,7 +218,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 #scene.save(iteration)  
                 evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
-                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=True)
+                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
                 if USE_CUSTOM_MODEL:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
                     sys.exit(0)
@@ -322,111 +316,6 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
             tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         torch.cuda.empty_cache()
-
-### 2DGS ###
-
-class Gaussian2DSet(nn.Module):
-    def __init__(self, xy, color, opacity, scale, rotation):
-        super().__init__()
-
-        # parametri ottimizzabili nel training 2D
-        self.xy = nn.Parameter(xy)          # [N,2]
-        self.color = nn.Parameter(color)    # [N,3]
-        self.opacity = nn.Parameter(opacity)
-        self.scale = nn.Parameter(scale)
-        self.rotation = nn.Parameter(rotation)
-    
-    @property
-    def get_opacity(self):
-        return self.opacity
-
-    @property
-    def get_scaling(self):
-        return self.scale
-
-    @property
-    def get_features(self):
-        return self.color
-
-    def parameters_2d(self):
-        return [self.means3D, self.color, self.opacity, self.scale, self.rotation]
-
-def build_2d_training_state(gaussians, image_gs_data):
-    
-    means2D = image_gs_data["means2D"]
-    cov2D = image_gs_data["cov2D"]
-
-    stats(means2D)
-    stats(cov2D)
-
-    scale, rot = extract_sr_from_cov2D(cov2D)
-
-    # fotometria
-    opacity = gaussians.get_opacity.clone().detach()
-
-    color = gaussians.get_features.clone().detach()
-    if color.dim() == 3:
-        color = color[:, 0, :]
-    color = color.view(color.shape[0], -1)
-
-    model_2d = Gaussian2DSet(
-        xy=means2D.cuda(),
-        color=color.cuda(),
-        opacity=opacity.cuda(),
-        scale=scale.cuda(),
-        rotation=rot.cuda()
-    )
-
-    return model_2d
-
-def extract_sr_from_cov2D(cov2D):
-    """
-    cov2D: [N, 3] -> (xx, xy, yy)
-
-    returns:
-        scale: [N,2]  (sqrt eigenvalues)
-        rot:   [N,2,2] eigenvectors (rotation basis)
-    """
-
-    a = cov2D[:, 0]
-    b = cov2D[:, 1]
-    c = cov2D[:, 2]
-
-    cov = torch.stack([
-        torch.stack([a, b], dim=-1),
-        torch.stack([b, c], dim=-1)
-    ], dim=-2)  # [N,2,2]
-
-    # eigen decomposition (simmetriche → stabile)
-    eigvals, eigvecs = torch.linalg.eigh(cov)
-
-    # sicurezza numerica
-    eigvals = torch.clamp(eigvals, min=1e-8)
-
-    scale = torch.sqrt(eigvals)  # deviazioni standard
-
-    rot = eigvecs  # colonne = direzioni principali
-
-    return scale, rot
-
-def train_single_view_2d(model_2d, pipe, bg, target_image, iterations=500):
-
-    optimizer = torch.optim.Adam(model_2d.parameters_2d(), lr=1e-3)
-
-    for it in range(iterations):
-
-        H, W = target_image.shape[1:]
-        render2D_pkg = render2D(model_2d, H, W, pipe, bg, separate_sh=SPARSE_ADAM_AVAILABLE)
-        pred = render2D_pkg["render"]
-
-        loss_l1 = torch.abs(pred - target_image).mean()
-        loss = loss_l1
-
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-
-    return model_2d
 
 ### UPSCALE ###
 def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model):
