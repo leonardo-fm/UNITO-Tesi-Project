@@ -18,7 +18,8 @@ from utils.sh_utils import eval_sh
 
 import numpy as np
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, USE_CUSTOM_MODEL, scaling_modifier = 1.0, separate_sh = False, override_color = None, use_trained_exp=False, scale_factor=1):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, USE_CUSTOM_MODEL, scaling_modifier = 1.0, 
+            separate_sh = False, override_color = None, use_trained_exp=False, scale_factor=1, patch_size=(1.0, 1.0), patch_offset=(0.0, 0.0)):
     """
     Render the scene. 
     
@@ -32,25 +33,70 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     except:
         pass
 
-    # Set up rasterization configuration
-    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
-    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+    if USE_CUSTOM_MODEL:
+        W = viewpoint_camera.image_width
+        H = viewpoint_camera.image_height
 
-    raster_settings = GaussianRasterizationSettings(
-        image_height=int(viewpoint_camera.image_height / scale_factor),
-        image_width=int(viewpoint_camera.image_width / scale_factor),
-        tanfovx=tanfovx,
-        tanfovy=tanfovy,
-        bg=bg_color,
-        scale_modifier=scaling_modifier,
-        viewmatrix=viewpoint_camera.world_view_transform,
-        projmatrix=viewpoint_camera.full_proj_transform,
-        sh_degree=pc.active_sh_degree,
-        campos=viewpoint_camera.camera_center,
-        prefiltered=False,
-        debug=pipe.debug,
-        antialiasing=pipe.antialiasing
-    )
+        su, sv = patch_size   # Percentuale larghezza/altezza (es. 0.5, 0.5)
+        u0, v0 = patch_offset # Offset da 0 a 1 (es. 0.2, 0.2)
+
+        # Set up rasterization configuration
+        tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+        tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+
+        # 1. Scala: l'intero range 1.0 viene espanso in base a 1/su
+        sx = 1.0 / su
+        sy = 1.0 / sv
+
+        # 2. Traslazione: 
+        # Il centro della patch in coordinate 0..1 è (u0 + su/2)
+        # Dobbiamo portarlo al centro di NDC (0.0) e scalare.
+        tx = (1.0 - 2.0 * u0 - su) / su
+        ty = (1.0 - 2.0 * v0 - sv) / sv
+
+        # Matrice di trasformazione Row-Major (come usata in 3DGS/PyTorch)
+        crop = torch.tensor([
+            [sx,  0,  0, 0],
+            [ 0, sy,  0, 0],
+            [ 0,  0,  1, 0],
+            [tx, ty,  0, 1]  # Traslazione in fondo per moltiplicazione V * M
+        ], dtype=torch.float32, device=viewpoint_camera.full_proj_transform.device)
+
+        raster_settings = GaussianRasterizationSettings(
+            image_height=int(viewpoint_camera.image_height * sv / scale_factor),
+            image_width=int(viewpoint_camera.image_width * su / scale_factor),
+            tanfovx=tanfovx * su,
+            tanfovy=tanfovy * sv,
+            bg=bg_color,
+            scale_modifier=scaling_modifier,
+            viewmatrix=viewpoint_camera.world_view_transform,
+            projmatrix=viewpoint_camera.full_proj_transform @ crop,
+            sh_degree=pc.active_sh_degree,
+            campos=viewpoint_camera.camera_center,
+            prefiltered=False,
+            debug=pipe.debug,
+            antialiasing=pipe.antialiasing
+        )
+    else:
+        # Set up rasterization configuration
+        tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+        tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+        
+        raster_settings = GaussianRasterizationSettings(
+            image_height=int(viewpoint_camera.image_height / scale_factor),
+            image_width=int(viewpoint_camera.image_width / scale_factor),
+            tanfovx=tanfovx,
+            tanfovy=tanfovy,
+            bg=bg_color,
+            scale_modifier=scaling_modifier,
+            viewmatrix=viewpoint_camera.world_view_transform,
+            projmatrix=viewpoint_camera.full_proj_transform,
+            sh_degree=pc.active_sh_degree,
+            campos=viewpoint_camera.camera_center,
+            prefiltered=False,
+            debug=pipe.debug,
+            antialiasing=pipe.antialiasing
+        )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 

@@ -84,13 +84,18 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_loss_for_log = 0.0
     ema_Ll1depth_for_log = 0.0
 
+    ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 8 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 1 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:]
+    patch_size = (1.0, 1.0)
+    patch_offset = (0.0, 0.0)
+    
     model = None #cnn_model.ProgressiveCNN_HR_SR(in_channels=4, num_features=8, num_blocks=2, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
     print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}")
+    ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -132,8 +137,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         bg = torch.rand((3), device="cuda") if opt.random_background else background
 
-        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
+        if iteration % 400 == 0:
+            a = 0.5
+            b = 0.25
+            patch_size = (a, a)
+            patch_offset = (b, b)
+
+        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, 
+                                separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor, patch_size=patch_size, patch_offset=patch_offset)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
+
+        if iteration % 400 == 0:
+            save_image(image, "_5")
+            sys.exit(0)
 
         if (USE_CUSTOM_MODEL):
             #### UPSCALE FUNC ####
@@ -151,12 +167,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         Ll1 = l1_loss(sr_image, gt_image)
 
-        #if (USE_CUSTOM_MODEL): # refuso di quando facevo compressed sensing
-        #    mask = torch.rand(viewpoint_cam.original_image.shape[-2:]) < 0.05
-        #    mask = mask.unsqueeze(0).expand(viewpoint_cam.original_image.shape[0], -1, -1)
-        #    Ll1 = l1_loss(sr_image[mask], gt_image[mask])
-        #else:
-        
         if FUSED_SSIM_AVAILABLE:
             ssim_value = fused_ssim(sr_image.unsqueeze(0), gt_image.unsqueeze(0))
         else:
@@ -1040,6 +1050,30 @@ def visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, ta
     else:
         plt.savefig("output_saved/tangent_hr.png", dpi=300)
     plt.close()
+
+def save_image(image, postfix=""):
+    """
+    Salva un'immagine RGB su disco.
+
+    Args:
+        image: torch.Tensor (H,W,3) oppure (3,H,W), valori in [0,1] o [0,255]
+    """
+
+    if isinstance(image, torch.Tensor):
+        image = image.detach().cpu()
+
+        if image.ndim == 3 and image.shape[0] == 3:
+            image = image.permute(1, 2, 0)
+
+        image = image.numpy()
+
+    if image.dtype != np.uint8:
+        image = np.clip(image, 0, 1)
+        image = (image * 255).astype(np.uint8)
+
+    img = Image.fromarray(image)
+    img.save(f"output_saved/cropped_image{postfix}.png")
+    print("Immagine crop salvata")
 
 ### METRICHE ###
 from skimage.metrics import structural_similarity as ssim_fn
