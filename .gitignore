@@ -34,3 +34,4 @@ docker-compose.local.yml
 data/
 dataset/
 output/
+image-gs/

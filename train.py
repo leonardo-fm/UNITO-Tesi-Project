@@ -11,9 +11,10 @@
 
 import os
 import torch
+import torch.nn as nn
 from random import randint
 from utils.loss_utils import l1_loss, ssim
-from gaussian_renderer import render, network_gui
+from gaussian_renderer import render, render2D, network_gui
 import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state, get_expon_lr_func
@@ -84,7 +85,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_Ll1depth_for_log = 0.0
 
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 8 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:]
     model = cnn_model.ProgressiveCNN_HR_SR(in_channels=4, num_features=8, num_blocks=2, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
@@ -133,6 +134,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
+
+        ### Render 2D ###
+        #if iteration == 100:
+        #    model_2D = build_2d_training_state(gaussians, render_pkg["image_gs_data"])
+        #    a = train_single_view_2d(model_2D, pipe, bg, viewpoint_cam.original_image.cuda())
+        ### ========= ###
 
         if (USE_CUSTOM_MODEL):
             #### UPSCALE FUNC ####
@@ -201,12 +208,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.close()
 
             #if USE_CUSTOM_MODEL and iteration % 300 == 0:
-            #    #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+            #    generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
             #    #visualize_gradient(render_pkg, tangent=True, sample_step=2, vector_scale=0.4)
             #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
             #    #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
-            #    evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
-            #    visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, tangent=True, sample_step=10, vector_scale=1.0)
+            #    #evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
+            #    #visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, tangent=True, sample_step=10, vector_scale=1.0)
             #    sys.exit(0)
 
             # Log and save
@@ -217,7 +224,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 #scene.save(iteration)  
                 evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
-                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False)
+                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=True)
                 if USE_CUSTOM_MODEL:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
                     sys.exit(0)
@@ -231,8 +238,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians_residual = compute_gaussian_residual(residuals_map, render_pkg, gaussians, depth_balance=depth_balance) if USE_CUSTOM_MODEL else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
+                    gaussians_residual = compute_gaussian_residual(residuals_map, render_pkg, gaussians, depth_balance=depth_balance) if False else None
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, gaussians_residual, residual_threshold, False)
 
                 if reset_opacity:
                     gaussians.reset_opacity()
@@ -316,17 +323,123 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         torch.cuda.empty_cache()
 
+### 2DGS ###
+
+class Gaussian2DSet(nn.Module):
+    def __init__(self, xy, color, opacity, scale, rotation):
+        super().__init__()
+
+        # parametri ottimizzabili nel training 2D
+        self.xy = nn.Parameter(xy)          # [N,2]
+        self.color = nn.Parameter(color)    # [N,3]
+        self.opacity = nn.Parameter(opacity)
+        self.scale = nn.Parameter(scale)
+        self.rotation = nn.Parameter(rotation)
+    
+    @property
+    def get_opacity(self):
+        return self.opacity
+
+    @property
+    def get_scaling(self):
+        return self.scale
+
+    @property
+    def get_features(self):
+        return self.color
+
+    def parameters_2d(self):
+        return [self.means3D, self.color, self.opacity, self.scale, self.rotation]
+
+def build_2d_training_state(gaussians, image_gs_data):
+    
+    means2D = image_gs_data["means2D"]
+    cov2D = image_gs_data["cov2D"]
+
+    stats(means2D)
+    stats(cov2D)
+
+    scale, rot = extract_sr_from_cov2D(cov2D)
+
+    # fotometria
+    opacity = gaussians.get_opacity.clone().detach()
+
+    color = gaussians.get_features.clone().detach()
+    if color.dim() == 3:
+        color = color[:, 0, :]
+    color = color.view(color.shape[0], -1)
+
+    model_2d = Gaussian2DSet(
+        xy=means2D.cuda(),
+        color=color.cuda(),
+        opacity=opacity.cuda(),
+        scale=scale.cuda(),
+        rotation=rot.cuda()
+    )
+
+    return model_2d
+
+def extract_sr_from_cov2D(cov2D):
+    """
+    cov2D: [N, 3] -> (xx, xy, yy)
+
+    returns:
+        scale: [N,2]  (sqrt eigenvalues)
+        rot:   [N,2,2] eigenvectors (rotation basis)
+    """
+
+    a = cov2D[:, 0]
+    b = cov2D[:, 1]
+    c = cov2D[:, 2]
+
+    cov = torch.stack([
+        torch.stack([a, b], dim=-1),
+        torch.stack([b, c], dim=-1)
+    ], dim=-2)  # [N,2,2]
+
+    # eigen decomposition (simmetriche → stabile)
+    eigvals, eigvecs = torch.linalg.eigh(cov)
+
+    # sicurezza numerica
+    eigvals = torch.clamp(eigvals, min=1e-8)
+
+    scale = torch.sqrt(eigvals)  # deviazioni standard
+
+    rot = eigvecs  # colonne = direzioni principali
+
+    return scale, rot
+
+def train_single_view_2d(model_2d, pipe, bg, target_image, iterations=500):
+
+    optimizer = torch.optim.Adam(model_2d.parameters_2d(), lr=1e-3)
+
+    for it in range(iterations):
+
+        H, W = target_image.shape[1:]
+        render2D_pkg = render2D(model_2d, H, W, pipe, bg, separate_sh=SPARSE_ADAM_AVAILABLE)
+        pred = render2D_pkg["render"]
+
+        loss_l1 = torch.abs(pred - target_image).mean()
+        loss = loss_l1
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    return model_2d
+
 ### UPSCALE ###
 def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model):
     ##### UPSCALE #####
     #result = cnn_upscale(render_pkg, model)
-    result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
-    #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
+    #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
+    result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     return result
 
 def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
     # immagine low-res renderizzata [C, H, W]
     image_lr = render_pkg["render"]
+    depth_lr = render_pkg["depth"]
 
     # ground truth originale [C, H_gt, W_gt]
     image_gt = camera.original_image
@@ -335,7 +448,8 @@ def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
     _, H_gt, W_gt = image_gt.shape
 
     # upscale bicubico della render
-    image_hr = F.interpolate( image_lr.unsqueeze(0), size=(H_gt, W_gt), mode='bicubic', align_corners=False)[0]
+    image_hr = F.interpolate(image_lr.unsqueeze(0), size=(H_gt, W_gt), mode='bicubic', align_corners=False)[0]
+    depth_hr = F.interpolate(depth_lr.unsqueeze(0), size=(H_gt, W_gt), mode='bicubic', align_corners=False)[0]
 
     # assicurarsi che GT sia nello stesso device e range
     image_gt = image_gt.to(image_hr.device)
@@ -346,7 +460,7 @@ def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
     # riduzione canali a mappa scalare
     residuals_map = residuals_map.mean(0, keepdim=True)
 
-    return {"image": image_hr, "residuals_map": residuals_map}
+    return {"image": image_hr, "residuals_map": residuals_map, "depth_map": depth_hr}
 
 def tangent_upscale_first_order(render_pkg, gaussians, camera, scale_factor, original_size):
     alpha = 1
@@ -623,7 +737,7 @@ def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balanc
     return gaussians_residual
 
 ### VISUALIZATION ##
-def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False):    
+def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False, show_depth_map=False):    
     print("Generating video")
     test_cameras = scene.getTestCameras()
     frames = []
@@ -643,6 +757,9 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
             upscale_result = upscale_function(render_np, gaussians, viewpoint_cam, scale_factor, original_size, model)
             image = upscale_result["image"]
             residuals_map = upscale_result["residuals_map"]  # shape: [1,H,W]
+            
+            if show_depth_map:
+                image = upscale_result["depth_map"]
 
             if show_residuals:
                 # normalizzazione globale
@@ -659,11 +776,23 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
                 # combinazione con immagine originale
                 alpha = 0.7  # intensità della colorazione rossa
                 image = (1 - alpha) * image + alpha * red_mask
+        
+        if show_depth_map and not USE_CUSTOM_MODEL:
+            image = render_np["depth"]
 
-        # ora dovrebbe essere [C,H,W], fai permute
-        image = image.permute(1,2,0).detach().cpu().numpy()  # [H,W,C]
-        image = (image * 255).clip(0,255).astype('uint8')
-        img = Image.fromarray(image)
+        image = image.detach().cpu()
+
+        if image.ndim == 3 and image.shape[0] == 3:
+            image = image.permute(1,2,0).numpy()
+            image = (image * 255).clip(0,255).astype('uint8')
+            img = Image.fromarray(image, mode="RGB")
+
+        elif image.ndim == 3 and image.shape[0] == 1:
+            image = image[0].numpy()
+            image = (image - image.min()) / (image.max() - image.min() + 1e-8)
+            image = (image * 255).clip(0,255).astype('uint8')
+            img = Image.fromarray(image, mode="L")
+
         frames.append(img)
     
     # Salva il video MP4 usando PIL
@@ -1045,6 +1174,7 @@ def compute_metrics(image, gt):
 
     return psnr.item(), ssim_val.item(), lpips_val
 
+# usare questo per farlo fuznionare: python train.py -s data/bicycle/images_8 --eval
 def evaluate_dataset(scene, render_func, pipe, background, USE_CUSTOM_MODEL):
     psnr_list = []
     ssim_list = []
