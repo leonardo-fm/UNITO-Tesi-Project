@@ -88,13 +88,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 1 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:]
-    patch_size = (1.0, 1.0)
-    patch_offset = (0.0, 0.0)
+    patch = 0.5
+    patch_size = (patch, patch)
+    patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
     model = None #cnn_model.ProgressiveCNN_HR_SR(in_channels=4, num_features=8, num_blocks=2, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
-    print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}")
+    print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}\n|patch_size={patch_size}")
     ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -136,34 +137,36 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             pipe.debug = True
 
         bg = torch.rand((3), device="cuda") if opt.random_background else background
-
-        if iteration % 400 == 0:
-            a = 0.5
-            b = 0.25
-            patch_size = (a, a)
-            patch_offset = (b, b)
+        
+        if USE_CUSTOM_MODEL:
+            patch_offset = calculate_offsets_range_from_norm((random.random(), random.random()), patch_size)
 
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, 
                                 separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor, patch_size=patch_size, patch_offset=patch_offset)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
 
-        if iteration % 400 == 0:
-            save_image(image, "_5")
-            sys.exit(0)
-
-        if (USE_CUSTOM_MODEL):
-            #### UPSCALE FUNC ####
-            upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model)
-            image = upscale_result["image"]
-            residuals_map = upscale_result["residuals_map"]
+        #### UPSCALE FUNC ####
+        #if USE_CUSTOM_MODEL:
+        #    upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model)
+        #    image = upscale_result["image"]
+        #    residuals_map = upscale_result["residuals_map"]
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
-            image = image * alpha_mask
+            if USE_CUSTOM_MODEL:
+                alpha_mask = crop_alpha_mask(alpha_mask, patch_size, patch_offset)
+                image = image * alpha_mask
+                image = upscale_bicubical(image, original_size, ignore=True)
+            else:
+                image = image * alpha_mask
 
         # Loss
         sr_image = image
         gt_image = viewpoint_cam.original_image.cuda()
+        
+        if USE_CUSTOM_MODEL:
+            gt_image = crop_gt_image(gt_image, patch_size, patch_offset)
+            gt_image = upscale_bicubical(gt_image, original_size, ignore=True)
 
         Ll1 = l1_loss(sr_image, gt_image)
 
@@ -243,7 +246,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
                     gaussians_residual = compute_gaussian_residual(residuals_map, render_pkg, gaussians, depth_balance=depth_balance) if False else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, gaussians_residual, residual_threshold, False)
+                    
+                    extent = scene.cameras_extent
+                    if USE_CUSTOM_MODEL:
+                        extent = scene.cameras_extent / patch_size[0]
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold, radii, gaussians_residual, residual_threshold, False)
 
                 if reset_opacity:
                     gaussians.reset_opacity()
@@ -326,6 +333,79 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
             tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         torch.cuda.empty_cache()
+
+### PATCH ###
+def calculate_offsets_range_from_norm(norm, patch_size):
+    nx, ny = norm
+    su, sv = patch_size
+    offset_u = nx * (1.0 - su)
+    offset_v = ny * (1.0 - sv)
+    return (offset_u, offset_v)
+
+def crop_gt_image(gt_image, patch_size, patch_offset):
+    # Estrazione dei valori dalle tuple
+    su, sv = patch_size
+    u0, v0 = patch_offset
+    
+    C, H, W = gt_image.shape
+    
+    # 1. Calcolo delle coordinate in pixel sulla GT originale
+    # Usiamo round() per essere consistenti con il calcolo dei pixel del rasterizzatore
+    left = int(round(u0 * W))
+    top = int(round(v0 * H))
+    width = int(round(su * W))
+    height = int(round(sv * H))
+    
+    # 2. Ritaglio (Slicing)
+    # PyTorch usa la convenzione [Canali, Altezza (y), Larghezza (x)]
+    gt_patch = gt_image[:, top:top+height, left:left+width]
+        
+    return gt_patch
+
+def crop_alpha_mask(alpha_mask, patch_size, patch_offset):
+    if alpha_mask is None:
+        return None
+
+    # Assicuriamoci che sia [C, H, W], solitamente C=1 per le maschere
+    if len(alpha_mask.shape) == 2:
+        alpha_mask = alpha_mask.unsqueeze(0)
+    
+    C, H, W = alpha_mask.shape
+    su, sv = patch_size
+    u0, v0 = patch_offset
+
+    # 1. Calcolo coordinate di ritaglio sulla risoluzione della maschera
+    left = int(round(u0 * W))
+    top = int(round(v0 * H))
+    w_crop = int(round(su * W))
+    h_crop = int(round(sv * H))
+
+    # 2. Esegui il crop
+    mask_patch = alpha_mask[:, top:top+h_crop, left:left+w_crop]
+            
+    return mask_patch
+
+def upscale_bicubical(image, original_size, ignore=False):
+    if ignore:
+        return image
+
+    # F.interpolate richiede un batch [B, C, H, W]
+    # Aggiungiamo la dimensione batch con unsqueeze(0)
+    if len(image.shape) == 3:
+        image = image.unsqueeze(0)
+        
+    # Eseguiamo l'upscale
+    # mode='bicubic' è più lento ma produce bordi più morbidi e dettagliati di 'bilinear'
+    # align_corners=False è lo standard per evitare shift nei pixel
+    upscaled = F.interpolate(
+        image, 
+        size=original_size, 
+        mode='bicubic', 
+        align_corners=False
+    )
+    
+    # Rimuoviamo la dimensione batch e torniamo a [C, H, W]
+    return upscaled.squeeze(0).clamp(0, 1) # clamp per evitare artefatti fuori range [0,1]
 
 ### UPSCALE ###
 def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model):
