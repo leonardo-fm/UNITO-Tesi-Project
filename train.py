@@ -88,7 +88,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 1 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:]
-    patch = 0.5
+    patch_start = 1
+    patch_end = 0.25
+    patch = 0.3
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
@@ -139,6 +141,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         bg = torch.rand((3), device="cuda") if opt.random_background else background
         
         if USE_CUSTOM_MODEL:
+            #iterations_norm = iteration / 7000
+            #patch_size_single = patch_end * iterations_norm + patch_start * (1 - iterations_norm)
+            #patch_size_single = math.floor(patch_size_single * 10) / 10
+            #current_ps = patch_size
+            #patch_size = (patch_size_single, patch_size_single)
+            #if current_ps != patch_size:
+            #    print(patch_size)
             patch_offset = calculate_offsets_range_from_norm((random.random(), random.random()), patch_size)
 
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, 
@@ -154,7 +163,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
             if USE_CUSTOM_MODEL:
-                alpha_mask = crop_alpha_mask(alpha_mask, patch_size, patch_offset)
+                alpha_mask = crop_alpha_mask(alpha_mask, image, patch_size, patch_offset)
                 image = image * alpha_mask
                 image = upscale_bicubical(image, original_size, ignore=True)
             else:
@@ -165,7 +174,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         gt_image = viewpoint_cam.original_image.cuda()
         
         if USE_CUSTOM_MODEL:
-            gt_image = crop_gt_image(gt_image, patch_size, patch_offset)
+            gt_image = crop_gt_image(gt_image, image, patch_size, patch_offset)
             gt_image = upscale_bicubical(gt_image, original_size, ignore=True)
 
         Ll1 = l1_loss(sr_image, gt_image)
@@ -342,7 +351,7 @@ def calculate_offsets_range_from_norm(norm, patch_size):
     offset_v = ny * (1.0 - sv)
     return (offset_u, offset_v)
 
-def crop_gt_image(gt_image, patch_size, patch_offset):
+def crop_gt_image(gt_image, reference_image, patch_size, patch_offset):
     # Estrazione dei valori dalle tuple
     su, sv = patch_size
     u0, v0 = patch_offset
@@ -359,10 +368,18 @@ def crop_gt_image(gt_image, patch_size, patch_offset):
     # 2. Ritaglio (Slicing)
     # PyTorch usa la convenzione [Canali, Altezza (y), Larghezza (x)]
     gt_patch = gt_image[:, top:top+height, left:left+width]
-        
+    
+    # allineaiamo 
+    gt_patch = F.interpolate(
+            gt_patch.unsqueeze(0), 
+            size=reference_image.shape[-2:], 
+            mode='bilinear', 
+            align_corners=False
+        ).squeeze(0)
+
     return gt_patch
 
-def crop_alpha_mask(alpha_mask, patch_size, patch_offset):
+def crop_alpha_mask(alpha_mask, reference_image, patch_size, patch_offset):
     if alpha_mask is None:
         return None
 
@@ -382,7 +399,15 @@ def crop_alpha_mask(alpha_mask, patch_size, patch_offset):
 
     # 2. Esegui il crop
     mask_patch = alpha_mask[:, top:top+h_crop, left:left+w_crop]
-            
+    
+    # allineaiamo 
+    mask_patch = F.interpolate(
+            mask_patch.unsqueeze(0), 
+            size=reference_image.shape[-2:], 
+            mode='bilinear', 
+            align_corners=False
+        ).squeeze(0)
+
     return mask_patch
 
 def upscale_bicubical(image, original_size, ignore=False):
