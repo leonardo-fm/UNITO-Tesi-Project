@@ -88,9 +88,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 1 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:]
+    image_index = 10 # 3 (frontale), 8 (alberi), 10 (case distanti)
+    
     patch_start = 1
     patch_end = 0.25
-    patch = 0.3
+    patch = 1.0
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
@@ -130,9 +132,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if not viewpoint_stack:
             viewpoint_stack = scene.getTrainCameras().copy()
             viewpoint_indices = list(range(len(viewpoint_stack)))
-        rand_idx = randint(0, len(viewpoint_indices) - 1)
-        viewpoint_cam = viewpoint_stack.pop(rand_idx)
-        vind = viewpoint_indices.pop(rand_idx)
+        #rand_idx = randint(0, len(viewpoint_indices) - 1)
+        #viewpoint_cam = viewpoint_stack.pop(rand_idx)
+        #vind = viewpoint_indices.pop(rand_idx)
+        viewpoint_cam = viewpoint_stack[image_index]
+        vind = viewpoint_indices[image_index]
 
         # Render
         if (iteration - 1) == debug_from:
@@ -224,6 +228,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.close()
 
             #if USE_CUSTOM_MODEL and iteration % 300 == 0:
+            #    evaluate_single_camera(scene, image_index, render, pipe, bg, USE_CUSTOM_MODEL)
+            #    save_image(sr_image)
+            #    save_image(gt_image, "_gt")
             #    generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
             #    #visualize_gradient(render_pkg, tangent=True, sample_step=2, vector_scale=0.4)
             #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
@@ -238,9 +245,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 #scene.save(iteration)  
-                evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
+                evaluate_single_camera(scene, image_index, render, pipe, bg, USE_CUSTOM_MODEL)
+                save_image(sr_image)
+                save_image(gt_image, "_gt")
+                #evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
-                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
+                #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
                 if USE_CUSTOM_MODEL:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
                     sys.exit(0)
@@ -1177,7 +1187,7 @@ def save_image(image, postfix=""):
         image = (image * 255).astype(np.uint8)
 
     img = Image.fromarray(image)
-    img.save(f"output_saved/cropped_image{postfix}.png")
+    img.save(f"output_saved/image{postfix}.png")
     print("Immagine crop salvata")
 
 ### METRICHE ###
@@ -1222,6 +1232,31 @@ def evaluate_dataset(scene, render_func, pipe, background, USE_CUSTOM_MODEL):
         psnr_list.append(psnr)
         ssim_list.append(ssim)
         lpips_list.append(lpips_val)
+
+    print("---- Evaluation Results ----")
+    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}")
+    print(f"SSIM: {sum(ssim_list)/len(ssim_list):.4f}")
+    print(f"LPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
+
+def evaluate_single_camera(scene, image_index, render_func, pipe, background, USE_CUSTOM_MODEL):
+    psnr_list = []
+    ssim_list = []
+    lpips_list = []
+
+    # tipicamente scene.getTestCameras() nel repo 3DGS
+    viewpoint_stack = scene.getTrainCameras().copy()
+    test_camera = viewpoint_stack[image_index]
+    print(test_camera)
+
+    render_pkg = render_func(test_camera, scene.gaussians, pipe, background, USE_CUSTOM_MODEL)
+    image = render_pkg["render"]
+    gt_image = test_camera.original_image.cuda()
+
+    psnr, ssim, lpips_val = compute_metrics(image, gt_image)
+
+    psnr_list.append(psnr)
+    ssim_list.append(ssim)
+    lpips_list.append(lpips_val)
 
     print("---- Evaluation Results ----")
     print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}")
