@@ -2,9 +2,9 @@ from PIL import Image
 import os
 
 # cartelle
-hr_dir_in =     "data/bicycle/images_8/images"              # GT originali
-hr_dir_out =    "data/bicycle"              # GT normalizzate multiplo 16
-lr_dir_out =    "data/bicycle_lr/input"     # LR generate
+hr_dir_in =     "../data/test_image/test_image_4k.png" # GT originali
+hr_dir_out =    "../data/test_image"                  # GT normalizzate multiplo 16
+lr_dir_out =    "../data/test_image"         # LR generate
 
 os.makedirs(hr_dir_out, exist_ok=True)
 os.makedirs(lr_dir_out, exist_ok=True)
