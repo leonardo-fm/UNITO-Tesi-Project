@@ -30,7 +30,7 @@ from torchvision import transforms
 import random
 import math
 import numpy as np
-from autoencoder import cnn_model
+from autoencoder import cnn_model_3 as cnn_model
 import matplotlib.pyplot as plt
 
 try:
@@ -86,9 +86,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 1 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
-    original_size = viewpoint_stack[0].original_image.shape[-2:]
-    image_index = 10 # 3 (frontale), 8 (alberi), 10 (case distanti)
+    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
+    image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
     patch_start = 1
     patch_end = 0.25
@@ -96,10 +96,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    model = None #cnn_model.ProgressiveCNN_HR_SR(in_channels=4, num_features=8, num_blocks=2, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
+    #model = cnn_model.GaussianImplicitUpscaler(num_features=32, num_blocks=4, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=16, final_size=original_size).cuda()
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
     print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}\n|patch_size={patch_size}")
+    torch.autograd.set_detect_anomaly(True)
     ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -159,10 +161,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
 
         #### UPSCALE FUNC ####
-        #if USE_CUSTOM_MODEL:
-        #    upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model)
-        #    image = upscale_result["image"]
-        #    residuals_map = upscale_result["residuals_map"]
+        if USE_CUSTOM_MODEL:
+            upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model)
+            image = upscale_result["image"]
+            residual_map = upscale_result["residual_map"]
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -180,6 +182,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if USE_CUSTOM_MODEL:
             gt_image = crop_gt_image(gt_image, image, patch_size, patch_offset)
             gt_image = upscale_bicubical(gt_image, original_size, ignore=True)
+            #gt_image = downscale(gt_image, original_size)
 
         Ll1 = l1_loss(sr_image, gt_image)
 
@@ -190,7 +193,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         # Loss function
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
-                
+
+        if USE_CUSTOM_MODEL:
+            # 2. SOBEL LOSS (La "sberla" per i bordi)
+            # Assicuriamoci che sr_image e gt_image abbiano la stessa forma [B, C, H, W]
+            # Se sono [C, H, W], aggiungiamo una dimensione con unsqueeze(0)
+            sr_batch = sr_image.unsqueeze(0) if sr_image.dim() == 3 else sr_image
+            gt_batch = gt_image.unsqueeze(0) if gt_image.dim() == 3 else gt_image
+            
+            L_sobel = sobel_loss(sr_batch, gt_batch)
+
+            # 3. UNIONE DELLE LOSS
+            # Peso lambda_edge alto (es. 10.0) per forzare la rete a reagire
+            lambda_edge = 1.0 
+            loss = loss + (lambda_edge * L_sobel)
+            
         # Depth regularization
         Ll1depth_pure = 0.0
         if depth_l1_weight(iteration) > 0 and viewpoint_cam.depth_reliable:
@@ -245,13 +262,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 #scene.save(iteration)  
-                evaluate_single_camera(scene, image_index, render, pipe, bg, USE_CUSTOM_MODEL)
+                evaluate_single_camera(sr_image, gt_image)
                 save_image(sr_image)
                 save_image(gt_image, "_gt")
                 #evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
-                if USE_CUSTOM_MODEL:
+                if USE_CUSTOM_MODEL and False:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
                     sys.exit(0)
 
@@ -264,7 +281,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians_residual = compute_gaussian_residual(residuals_map, render_pkg, gaussians, depth_balance=depth_balance) if False else None
+                    gaussians_residual = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance) if False else None
                     
                     extent = scene.cameras_extent
                     if USE_CUSTOM_MODEL:
@@ -442,12 +459,26 @@ def upscale_bicubical(image, original_size, ignore=False):
     # Rimuoviamo la dimensione batch e torniamo a [C, H, W]
     return upscaled.squeeze(0).clamp(0, 1) # clamp per evitare artefatti fuori range [0,1]
 
+def downscale(image, original_size):
+    # F.interpolate richiede un batch [B, C, H, W]
+    # Aggiungiamo la dimensione batch con unsqueeze(0)
+    if len(image.shape) == 3:
+        image = image.unsqueeze(0)
+        
+    # Eseguiamo l'upscale
+    # mode='bicubic' è più lento ma produce bordi più morbidi e dettagliati di 'bilinear'
+    # align_corners=False è lo standard per evitare shift nei pixel
+    upscaled = F.interpolate(image, size=original_size, mode='area')
+    
+    # Rimuoviamo la dimensione batch e torniamo a [C, H, W]
+    return upscaled.squeeze(0).clamp(0, 1) # clamp per evitare artefatti fuori range [0,1]
+
 ### UPSCALE ###
 def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model):
     ##### UPSCALE #####
-    #result = cnn_upscale(render_pkg, model)
+    result = cnn_upscale(render_pkg, model)
     #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
-    result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
+    #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     return result
 
 def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
@@ -469,12 +500,12 @@ def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
     image_gt = image_gt.to(image_hr.device)
 
     # residual rispetto alla GT
-    residuals_map = (image_hr - image_gt).abs()
+    residual_map = (image_hr - image_gt).abs()
 
     # riduzione canali a mappa scalare
-    residuals_map = residuals_map.mean(0, keepdim=True)
+    residual_map = residual_map.mean(0, keepdim=True)
 
-    return {"image": image_hr, "residuals_map": residuals_map, "depth_map": depth_hr}
+    return {"image": image_hr, "residual_map": residual_map, "depth_map": depth_hr}
 
 def tangent_upscale_first_order(render_pkg, gaussians, camera, scale_factor, original_size):
     alpha = 1
@@ -525,15 +556,15 @@ def tangent_upscale_first_order(render_pkg, gaussians, camera, scale_factor, ori
     image_hr = image_up + alpha * (gx_sample * dx.unsqueeze(0) + gy_sample * dy.unsqueeze(0))
 
     # residual (quanto il gradiente modifica il valore)
-    residuals_map = (gx_sample * dx.unsqueeze(0) + gy_sample * dy.unsqueeze(0)).abs()
+    residual_map = (gx_sample * dx.unsqueeze(0) + gy_sample * dy.unsqueeze(0)).abs()
     
     # normalization
-    min_val = residuals_map.min()
-    max_val = residuals_map.max()
+    min_val = residual_map.min()
+    max_val = residual_map.max()
 
-    residuals_map = (residuals_map - min_val) / (max_val - min_val + 1e-8)
+    residual_map = (residual_map - min_val) / (max_val - min_val + 1e-8)
 
-    return {"image": image_hr, "residuals_map": residuals_map}
+    return {"image": image_hr, "residual_map": residual_map}
 
 def tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size):
     alpha = 1.0
@@ -609,13 +640,13 @@ def tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size):
 
     # inizializzazione output
     image_hr = torch.zeros((C,Hh,Wh), device=device)
-    residuals_map = torch.zeros((Hh,Wh), device=device)
+    residual_map = torch.zeros((Hh,Wh), device=device)
     weight_map = torch.zeros((Hh,Wh), device=device)
 
     # scatter_add contributi
     image_hr.index_put_((channel_idx, ys_flat_repeat, xs_flat_repeat),
                         contrib_flat.flatten() * weight_flat.repeat(C), accumulate=True)
-    residuals_map.index_put_((ys_flat_repeat[:N*K], xs_flat_repeat[:N*K]),
+    residual_map.index_put_((ys_flat_repeat[:N*K], xs_flat_repeat[:N*K]),
                              (tangent_flat * weight_flat).repeat(1), accumulate=True)
     weight_map.index_put_((ys_flat, xs_flat), weight_flat, accumulate=True)
 
@@ -623,9 +654,9 @@ def tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size):
     mask = weight_map > 0
     for c in range(C):
         image_hr[c, mask] /= weight_map[mask]
-    residuals_map[mask] /= weight_map[mask]
+    residual_map[mask] /= weight_map[mask]
 
-    return {"image": image_hr, "residuals_map": residuals_map}
+    return {"image": image_hr, "residual_map": residual_map}
 
 def build_gradient_map(render_pkg, gaussians, camera):
     C, H, W = render_pkg["render"].shape
@@ -674,28 +705,28 @@ def build_gradient_map(render_pkg, gaussians, camera):
 
 def cnn_upscale(render_pkg, model):
     image = render_pkg["render"].unsqueeze(0)
-    depth = render_pkg["depth"].unsqueeze(0)
+    #depth = render_pkg["depth"].unsqueeze(0)
     
     # normalizzazione depth
-    depth = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8)
+    #depth = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8)
     
     # caloliamo la mappa per il gradiente del colore
     # color_grad = compute_color_gradient(image)
-    image = torch.cat([image, depth], dim=1)
+    #image = torch.cat([image, depth], dim=1)
     
     result_cnn = model(image)
     image = result_cnn["image"].squeeze(0)
-    residuals_map = result_cnn["residuals_map"].squeeze(0)
+    residual_map = result_cnn["residual_map"].squeeze(0)
 
-    return {"image": image, "residuals_map": residuals_map}
+    return {"image": image, "residual_map": residual_map}
 
-def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balance=0.5):
-    device = residuals_map.device
-    H_hr, W_hr = residuals_map.shape[1:]
+def compute_gaussian_residual(residual_map, render_out, gaussians, depth_balance=0.5):
+    device = residual_map.device
+    H_hr, W_hr = residual_map.shape[1:]
     H_lr, W_lr = render_out["depth"].shape[1:]
 
     # ridimensionamento residui HR -> LR mantenendo batch
-    residuals_lr = F.interpolate(residuals_map.unsqueeze(0), size=(H_lr, W_lr), mode="bilinear", align_corners=False).squeeze(0)
+    residuals_lr = F.interpolate(residual_map.unsqueeze(0), size=(H_lr, W_lr), mode="bilinear", align_corners=False).squeeze(0)
 
     # normalizzazione lungo le dimensioni spaziali
     residuals_min = residuals_lr.amin(dim=(1, 2), keepdim=True)
@@ -750,6 +781,43 @@ def compute_gaussian_residual(residuals_map, render_out, gaussians, depth_balanc
     gaussians_residual = torch.cat([points3D, residuals_all.unsqueeze(1), ids.unsqueeze(1)], dim=1)
     return gaussians_residual
 
+def get_image_gradients(img):
+    """
+    Calcola i gradienti orizzontali e verticali di un'immagine.
+    img: [C, H, W] o [B, C, H, W]
+    """
+    # Differenza tra pixel vicini in orizzontale
+    grad_x = img[..., :, 1:] - img[..., :, :-1]
+    # Differenza tra pixel vicini in verticale
+    grad_y = img[..., 1:, :] - img[..., :-1, :]
+    return grad_x, grad_y
+
+def sobel_loss(sr, gt):
+    # Kernel di Sobel
+    sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32).view(1, 1, 3, 3).cuda()
+    sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32).view(1, 1, 3, 3).cuda()
+    
+    def apply_sobel(img):
+        # Forza l'immagine a 4D [B, C, H, W]
+        if img.dim() == 3: img = img.unsqueeze(0)
+        B, C, H, W = img.shape
+        
+        # Applichiamo il filtro a ogni canale separatamente
+        # Usiamo groups=C per processare tutti i canali in un colpo solo (più veloce)
+        # Ma per semplicità ora facciamo un loop sui canali se C > 1
+        grads = []
+        for i in range(C):
+            ch = img[:, i:i+1, :, :]
+            gx = F.conv2d(ch, sobel_x, padding=1)
+            gy = F.conv2d(ch, sobel_y, padding=1)
+            grads.append(torch.sqrt(gx**2 + gy**2 + 1e-8))
+        return torch.cat(grads, dim=1)
+
+    map_sr = apply_sobel(sr)
+    map_gt = apply_sobel(gt)
+    
+    return F.l1_loss(map_sr, map_gt)
+
 ### VISUALIZATION ##
 def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False, show_depth_map=False):    
     print("Generating video")
@@ -770,14 +838,14 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
         if USE_CUSTOM_MODEL:
             upscale_result = upscale_function(render_np, gaussians, viewpoint_cam, scale_factor, original_size, model)
             image = upscale_result["image"]
-            residuals_map = upscale_result["residuals_map"]  # shape: [1,H,W]
+            residual_map = upscale_result["residual_map"]  # shape: [1,H,W]
             
             if show_depth_map:
                 image = upscale_result["depth_map"]
 
             if show_residuals:
                 # normalizzazione globale
-                residuals_norm = residuals_map / (residuals_map.max() + 1e-8)
+                residuals_norm = residual_map / (residual_map.max() + 1e-8)
                 
                 # funzione esponenziale: enfatizza residui alti
                 gamma = 3.0  # più alto gamma, più solo residui grandi diventano rossi
@@ -1234,34 +1302,13 @@ def evaluate_dataset(scene, render_func, pipe, background, USE_CUSTOM_MODEL):
         lpips_list.append(lpips_val)
 
     print("---- Evaluation Results ----")
-    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}")
-    print(f"SSIM: {sum(ssim_list)/len(ssim_list):.4f}")
-    print(f"LPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
+    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
 
-def evaluate_single_camera(scene, image_index, render_func, pipe, background, USE_CUSTOM_MODEL):
-    psnr_list = []
-    ssim_list = []
-    lpips_list = []
-
-    # tipicamente scene.getTestCameras() nel repo 3DGS
-    viewpoint_stack = scene.getTrainCameras().copy()
-    test_camera = viewpoint_stack[image_index]
-    print(test_camera)
-
-    render_pkg = render_func(test_camera, scene.gaussians, pipe, background, USE_CUSTOM_MODEL)
-    image = render_pkg["render"]
-    gt_image = test_camera.original_image.cuda()
-
+def evaluate_single_camera(image, gt_image):
     psnr, ssim, lpips_val = compute_metrics(image, gt_image)
 
-    psnr_list.append(psnr)
-    ssim_list.append(ssim)
-    lpips_list.append(lpips_val)
-
     print("---- Evaluation Results ----")
-    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}")
-    print(f"SSIM: {sum(ssim_list)/len(ssim_list):.4f}")
-    print(f"LPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
+    print(f"PSNR: {psnr:.4f}\nSSIM: {ssim:.4f}\nLPIPS: {lpips_val:.4f}")
 
 def stats(obj):
     min_val = obj.min()
