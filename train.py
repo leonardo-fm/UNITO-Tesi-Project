@@ -25,6 +25,7 @@ from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 from autoencoder.model import BicubicSR, BicubicSR_old, bicubic_resize, BicubicSR_AI
 from PIL import Image
+import io
 import torch.nn.functional as F
 from torchvision import transforms
 import random
@@ -86,7 +87,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
@@ -97,11 +98,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
     #model = cnn_model.GaussianImplicitUpscaler(num_features=32, num_blocks=4, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=16, final_size=original_size).cuda()
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=128, final_size=original_size).cuda()
+    optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-4)
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
     print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}\n|patch_size={patch_size}")
     torch.autograd.set_detect_anomaly(True)
+
+    maker = GifMaker()
     ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -159,30 +163,44 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, 
                                 separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor, patch_size=patch_size, patch_offset=patch_offset)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
+        
+        image_su = None
+        gt_image = viewpoint_cam.original_image.cuda()
 
         #### UPSCALE FUNC ####
         if USE_CUSTOM_MODEL:
-            upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model)
-            image = upscale_result["image"]
+            #if iteration % 250 == 0:
+            #    maker.process_image(image)
+            render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
+            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, iteration)
+            image_su = upscale_result["image"]
             residual_map = upscale_result["residual_map"]
+
+            # --- OTTIMIZZAZIONE UPSCALER (MSE) ---
+            loss_mse_sr = F.mse_loss(image_su, gt_image)
+            
+            optimizer_upscale.zero_grad()
+            loss_mse_sr.backward()
+            optimizer_upscale.step()
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
             if USE_CUSTOM_MODEL:
-                alpha_mask = crop_alpha_mask(alpha_mask, image, patch_size, patch_offset)
+                alpha_mask = downscale(alpha_mask, image.shape[-2:])
                 image = image * alpha_mask
-                image = upscale_bicubical(image, original_size, ignore=True)
+                #alpha_mask = crop_alpha_mask(alpha_mask, image, patch_size, patch_offset)
+                #image = image * alpha_mask
+                #image = upscale_bicubical(image, original_size, ignore=True)
             else:
                 image = image * alpha_mask
 
         # Loss
         sr_image = image
-        gt_image = viewpoint_cam.original_image.cuda()
-        
+
         if USE_CUSTOM_MODEL:
-            gt_image = crop_gt_image(gt_image, image, patch_size, patch_offset)
-            gt_image = upscale_bicubical(gt_image, original_size, ignore=True)
-            #gt_image = downscale(gt_image, original_size)
+            #gt_image = crop_gt_image(gt_image, image, patch_size, patch_offset)
+            #gt_image = upscale_bicubical(gt_image, original_size, ignore=True)
+            gt_image = downscale(gt_image, image.shape[-2:])
 
         Ll1 = l1_loss(sr_image, gt_image)
 
@@ -193,21 +211,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         # Loss function
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
-
-        if USE_CUSTOM_MODEL:
-            # 2. SOBEL LOSS (La "sberla" per i bordi)
-            # Assicuriamoci che sr_image e gt_image abbiano la stessa forma [B, C, H, W]
-            # Se sono [C, H, W], aggiungiamo una dimensione con unsqueeze(0)
-            sr_batch = sr_image.unsqueeze(0) if sr_image.dim() == 3 else sr_image
-            gt_batch = gt_image.unsqueeze(0) if gt_image.dim() == 3 else gt_image
-            
-            L_sobel = sobel_loss(sr_batch, gt_batch)
-
-            # 3. UNIONE DELLE LOSS
-            # Peso lambda_edge alto (es. 10.0) per forzare la rete a reagire
-            lambda_edge = 1.0 
-            loss = loss + (lambda_edge * L_sobel)
-            
+   
         # Depth regularization
         Ll1depth_pure = 0.0
         if depth_l1_weight(iteration) > 0 and viewpoint_cam.depth_reliable:
@@ -223,6 +227,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             Ll1depth = 0
 
         loss.backward()
+
+        if USE_CUSTOM_MODEL:
+            sr_image = image_su
+            gt_image = viewpoint_cam.original_image.cuda()
 
         iter_end.record()
 
@@ -265,15 +273,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 evaluate_single_camera(sr_image, gt_image)
                 save_image(sr_image)
                 save_image(gt_image, "_gt")
+                #maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
                 #evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
-                if USE_CUSTOM_MODEL and False:
+                if USE_CUSTOM_MODEL and True:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
                     sys.exit(0)
 
             # Densification
-            if iteration < opt.densify_until_iter:
+            if iteration < opt.densify_until_iter:                    
+
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
@@ -474,11 +484,14 @@ def downscale(image, original_size):
     return upscaled.squeeze(0).clamp(0, 1) # clamp per evitare artefatti fuori range [0,1]
 
 ### UPSCALE ###
-def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model):
+def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model, iteration=0):
     ##### UPSCALE #####
+    #if iteration < 4000:
+    #else:
+    
     result = cnn_upscale(render_pkg, model)
-    #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
     #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
+    #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
     return result
 
 def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
@@ -1257,6 +1270,54 @@ def save_image(image, postfix=""):
     img = Image.fromarray(image)
     img.save(f"output_saved/image{postfix}.png")
     print("Immagine crop salvata")
+
+class GifMaker:
+    def __init__(self):
+        # Buffer interno per memorizzare gli oggetti Image
+        self._buffer = []
+
+    def process_image(self, image, save=False, filename="output.gif", duration=500):
+        
+        # --- LOGICA DI CONVERSIONE (derivata dalla tua funzione) ---
+        if isinstance(image, torch.Tensor):
+            image = image.detach().cpu()
+            # Se è (C, H, W), portalo a (H, W, C)
+            if image.ndim == 3 and image.shape[0] == 3:
+                image = image.permute(1, 2, 0)
+            image = image.numpy()
+
+        if image.dtype != np.uint8:
+            # Assumiamo che se non è uint8 sia in range [0, 1]
+            image = np.clip(image, 0, 1)
+            image = (image * 255).astype(np.uint8)
+
+        # Creazione oggetto PIL Image
+        img_pil = Image.fromarray(image)
+        
+        # Aggiunta al buffer
+        self._buffer.append(img_pil)
+
+        # --- LOGICA DI SALVATAGGIO GIF ---
+        if save:
+            if not self._buffer:
+                print("Buffer vuoto, nulla da salvare.")
+                return
+
+            # Assicuriamoci che la cartella di destinazione esista
+            os.makedirs(os.path.dirname(filename) if os.path.dirname(filename) else ".", exist_ok=True)
+
+            self._buffer[0].save(
+                filename,
+                save_all=True,
+                append_images=self._buffer[1:],
+                optimize=False,
+                duration=duration,
+                loop=0
+            )
+            print(f"GIF creata con {len(self._buffer)} frame e salvata in: {filename}")
+            
+            # Opzionale: svuota il buffer se vuoi ricominciare una nuova GIF da zero
+            # self._buffer = []
 
 ### METRICHE ###
 from skimage.metrics import structural_similarity as ssim_fn
