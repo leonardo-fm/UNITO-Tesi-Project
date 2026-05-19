@@ -32,6 +32,7 @@ import random
 import math
 import numpy as np
 from autoencoder import cnn_model_3 as cnn_model
+from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
 
 try:
@@ -83,6 +84,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     viewpoint_stack = scene.getTrainCameras().copy()
     viewpoint_indices = list(range(len(viewpoint_stack)))
     ema_loss_for_log = 0.0
+    ema_loss_for_log_cnn = 0.0
     ema_Ll1depth_for_log = 0.0
 
     ################## COSE MIE ###################
@@ -106,6 +108,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     torch.autograd.set_detect_anomaly(True)
 
     maker = GifMaker()
+
+    args = Namespace(n_resblocks=16, n_feats=64, scale=[4], rgb_range=255, n_colors=3, res_scale=1)
+    model_edsr = edsr(args).cuda()
+    model_edsr.eval()
+    state_dict = torch.load("EDSR/weight/edsr_baseline_x4-6b446fab.pt")
+    model_edsr.load_state_dict(state_dict, strict=True)
     ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -169,19 +177,23 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         #### UPSCALE FUNC ####
         if USE_CUSTOM_MODEL:
-            #if iteration % 250 == 0:
-            #    maker.process_image(image)
+            if iteration % 250 == 0:
+                maker.process_image(image)
             render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
-            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, iteration)
+            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
             image_su = upscale_result["image"]
             residual_map = upscale_result["residual_map"]
 
             # --- OTTIMIZZAZIONE UPSCALER (MSE) ---
             loss_mse_sr = F.mse_loss(image_su, gt_image)
+
+            #optimizer_upscale.zero_grad()
+            #loss_mse_sr.backward()
+            #optimizer_upscale.step()
             
-            optimizer_upscale.zero_grad()
-            loss_mse_sr.backward()
-            optimizer_upscale.step()
+            ema_loss_for_log_cnn = 0.4 * loss_mse_sr.item() + 0.6 * ema_loss_for_log_cnn
+            #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
+            ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -228,10 +240,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         loss.backward()
 
-        if USE_CUSTOM_MODEL:
-            sr_image = image_su
-            gt_image = viewpoint_cam.original_image.cuda()
-
         iter_end.record()
 
         with torch.no_grad():
@@ -242,9 +250,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             if iteration % 10 == 0:
                 postfix_dict = {
-                    "Loss": f"{ema_loss_for_log:.5f}",
+                    "Loss": f"{ema_loss_for_log:.3f}",
+                    "Loss_cnn": f"{ema_loss_for_log_cnn:.3f}",
                     #"Depth Loss": f"{ema_Ll1depth_for_log:.7f}",
-                    "PSNR": f"{ema_psnr_for_log:.2f}",
+                    "PSNR": f"{ema_psnr_for_log_cnn:.2f}",
                     "NG": f"{gaussians.get_xyz.shape[0]}"
                 }
                 progress_bar.set_postfix(postfix_dict)
@@ -268,12 +277,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # si rompe per via del pezzo in più di tangent
             #training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
             if (iteration in saving_iterations):
+                if USE_CUSTOM_MODEL:
+                    sr_image = image_su
+                    gt_image = viewpoint_cam.original_image.cuda()
+
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 #scene.save(iteration)  
                 evaluate_single_camera(sr_image, gt_image)
                 save_image(sr_image)
                 save_image(gt_image, "_gt")
-                #maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
+                maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
                 #evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
@@ -484,14 +497,17 @@ def downscale(image, original_size):
     return upscaled.squeeze(0).clamp(0, 1) # clamp per evitare artefatti fuori range [0,1]
 
 ### UPSCALE ###
-def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model, iteration=0):
+def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model, model_edsr, iteration=0):
     ##### UPSCALE #####
     #if iteration < 4000:
     #else:
     
-    result = cnn_upscale(render_pkg, model)
+    result = EDSR_upscale(render_pkg, model_edsr)
+    #result = cnn_upscale(render_pkg, model)
     #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
+
+    result["image"] = upscale_bicubical(result["image"], original_size)
     return result
 
 def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
@@ -730,6 +746,18 @@ def cnn_upscale(render_pkg, model):
     result_cnn = model(image)
     image = result_cnn["image"].squeeze(0)
     residual_map = result_cnn["residual_map"].squeeze(0)
+
+    return {"image": image, "residual_map": residual_map}
+
+def EDSR_upscale(render_pkg, model):
+    image = render_pkg["render"].unsqueeze(0)
+
+    image = image * 255.0
+    result = model(image)
+    result = result / 255.0
+
+    image = result.squeeze(0)
+    residual_map = None
 
     return {"image": image, "residual_map": residual_map}
 
