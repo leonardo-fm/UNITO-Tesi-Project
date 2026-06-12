@@ -89,7 +89,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
@@ -99,8 +99,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    #model = cnn_model.GaussianImplicitUpscaler(num_features=32, num_blocks=4, kernel_size=3, scale_factor=scale_factor, final_size=original_size).cuda()
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=128, final_size=original_size).cuda()
+    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=128, final_size=original_size).cuda()
+    model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
     optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-4)
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
@@ -146,11 +146,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if not viewpoint_stack:
             viewpoint_stack = scene.getTrainCameras().copy()
             viewpoint_indices = list(range(len(viewpoint_stack)))
-        #rand_idx = randint(0, len(viewpoint_indices) - 1)
-        #viewpoint_cam = viewpoint_stack.pop(rand_idx)
-        #vind = viewpoint_indices.pop(rand_idx)
-        viewpoint_cam = viewpoint_stack[image_index]
-        vind = viewpoint_indices[image_index]
+        rand_idx = randint(0, len(viewpoint_indices) - 1)
+        viewpoint_cam = viewpoint_stack.pop(rand_idx)
+        vind = viewpoint_indices.pop(rand_idx)
+        #viewpoint_cam = viewpoint_stack[image_index]
+        #vind = viewpoint_indices[image_index]
+        # cercare TODO_CAMERA
 
         # Render
         if (iteration - 1) == debug_from:
@@ -177,8 +178,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         #### UPSCALE FUNC ####
         if USE_CUSTOM_MODEL:
-            if iteration % 250 == 0:
-                maker.process_image(image)
+            #if iteration % 250 == 0:
+            #    maker.process_image(image)
             render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
             upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
             image_su = upscale_result["image"]
@@ -186,15 +187,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             # --- OTTIMIZZAZIONE UPSCALER (MSE) ---
             loss_mse_sr = F.mse_loss(image_su, gt_image)
-
-            #optimizer_upscale.zero_grad()
-            #loss_mse_sr.backward()
-            #optimizer_upscale.step()
+            
+            optimizer_upscale.zero_grad()
+            loss_mse_sr.backward()
+            optimizer_upscale.step()
             
             ema_loss_for_log_cnn = 0.4 * loss_mse_sr.item() + 0.6 * ema_loss_for_log_cnn
             #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
             ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
-
+        
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
             if USE_CUSTOM_MODEL:
@@ -249,13 +250,22 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             ema_psnr_for_log = 10 * torch.log10(1**2 / F.mse_loss(sr_image, gt_image))
 
             if iteration % 10 == 0:
-                postfix_dict = {
-                    "Loss": f"{ema_loss_for_log:.3f}",
-                    "Loss_cnn": f"{ema_loss_for_log_cnn:.3f}",
-                    #"Depth Loss": f"{ema_Ll1depth_for_log:.7f}",
-                    "PSNR": f"{ema_psnr_for_log_cnn:.2f}",
-                    "NG": f"{gaussians.get_xyz.shape[0]}"
-                }
+                if USE_CUSTOM_MODEL:
+                    postfix_dict = {
+                        "Loss": f"{ema_loss_for_log:.3f}",
+                        "Loss_cnn": f"{ema_loss_for_log_cnn:.3f}",
+                        #"Depth Loss": f"{ema_Ll1depth_for_log:.7f}",
+                        "PSNR": f"{ema_psnr_for_log:.2f}", # aggiungere _cnn per quando c e cnn
+                        "NG": f"{gaussians.get_xyz.shape[0]}"
+                    }
+                else:
+                    postfix_dict = {
+                        "Loss": f"{ema_loss_for_log:.3f}",
+                        #"Depth Loss": f"{ema_Ll1depth_for_log:.7f}",
+                        "PSNR": f"{ema_psnr_for_log:.2f}",
+                        "NG": f"{gaussians.get_xyz.shape[0]}"
+                    }
+
                 progress_bar.set_postfix(postfix_dict)
                 progress_bar.update(10)
             if iteration == opt.iterations:
@@ -269,7 +279,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #    #visualize_gradient(render_pkg, tangent=True, sample_step=2, vector_scale=0.4)
             #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
             #    #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
-            #    #evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
+            #    evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
             #    #visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, tangent=True, sample_step=10, vector_scale=1.0)
             #    sys.exit(0)
 
@@ -283,13 +293,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 #scene.save(iteration)  
-                evaluate_single_camera(sr_image, gt_image)
+                #evaluate_single_camera(sr_image, gt_image)
                 save_image(sr_image)
                 save_image(gt_image, "_gt")
-                maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
-                #evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
+                #maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
+                evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
-                #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
+                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
                 if USE_CUSTOM_MODEL and True:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
                     sys.exit(0)
@@ -502,8 +512,8 @@ def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size,
     #if iteration < 4000:
     #else:
     
-    result = EDSR_upscale(render_pkg, model_edsr)
-    #result = cnn_upscale(render_pkg, model)
+    #result = EDSR_upscale(render_pkg, model_edsr)
+    result = cnn_upscale(render_pkg, model)
     #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
 
@@ -865,8 +875,8 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
     test_cameras = scene.getTestCameras()
     frames = []
     if len(test_cameras) == 0:
-        test_cameras = scene.getTrainCameras()
-        test_cameras = test_cameras[::13] # prendiamo 1 ogni 13
+        test_cameras = scene.getTestCameras()
+        #test_cameras = test_cameras[::13] # prendiamo 1 ogni 13
 
     for viewpoint_cam in test_cameras:
         
@@ -877,7 +887,7 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
 
         ### UPSCALE FUNC ####
         if USE_CUSTOM_MODEL:
-            upscale_result = upscale_function(render_np, gaussians, viewpoint_cam, scale_factor, original_size, model)
+            upscale_result = upscale_function(render_np, gaussians, viewpoint_cam, scale_factor, original_size, model, None)
             image = upscale_result["image"]
             residual_map = upscale_result["residual_map"]  # shape: [1,H,W]
             
@@ -923,7 +933,7 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
         "output_saved/model.gif",
         save_all=True,
         append_images=frames[1:],
-        duration=1000,
+        duration=800,
         loop=1
     )
     print(f"Video salvato")
@@ -1377,7 +1387,7 @@ def evaluate_dataset(scene, render_func, pipe, background, USE_CUSTOM_MODEL):
 
     # tipicamente scene.getTestCameras() nel repo 3DGS
     test_cameras = scene.getTestCameras()
-    print(test_cameras)
+    print(f"Test Cameras: {test_cameras}")
 
     for cam in tqdm(test_cameras, desc="Evaluating"):
         render_pkg = render_func(cam, scene.gaussians, pipe, background, USE_CUSTOM_MODEL)
