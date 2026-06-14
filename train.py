@@ -99,8 +99,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=128, final_size=original_size).cuda()
-    model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=128, upscale_factor=scale_factor, final_size=original_size).cuda()
+    #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
     optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-4)
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
@@ -178,24 +178,41 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         #### UPSCALE FUNC ####
         if USE_CUSTOM_MODEL:
-            #if iteration % 250 == 0:
             #    maker.process_image(image)
             render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
             upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
             image_su = upscale_result["image"]
             residual_map = upscale_result["residual_map"]
+            if iteration % 1000 == 0:
+                save_image(residual_map, "_res")
+                save_image(image_su, "_su")
+        
+            # --- OTTIMIZZAZIONE UPSCALER (COMPOSITA CON GUIDA GEOMETRICA) ---
+            # Bilanciamento dei pesi per guidare l'estrazione delle alte frequenze
+            lambda_sobel = 0.1
+            lambda_freq = 0.02
 
-            # --- OTTIMIZZAZIONE UPSCALER (MSE) ---
+            # 1. Calcolo MSE pesato spazialmente
             loss_mse_sr = F.mse_loss(image_su, gt_image)
-            
+
+            # 2. Calcolo Sobel Loss pesata spazialmente
+            loss_sobel = sobel_loss(image_su, gt_image)
+
+            # 3. Frequency Loss (rimane globale poiché opera nel dominio delle frequenze)
+            loss_ft = frequency_loss_hamming(image_su, gt_image)
+
+            # Loss totale combinata
+            loss_total_upscale = loss_mse_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft)
+
             optimizer_upscale.zero_grad()
-            loss_mse_sr.backward()
+            loss_total_upscale.backward()
             optimizer_upscale.step()
             
             ema_loss_for_log_cnn = 0.4 * loss_mse_sr.item() + 0.6 * ema_loss_for_log_cnn
             #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
             ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
-        
+        ######################
+
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
             if USE_CUSTOM_MODEL:
@@ -272,6 +289,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.close()
 
             #if USE_CUSTOM_MODEL and iteration % 300 == 0:
+            #    generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
             #    evaluate_single_camera(scene, image_index, render, pipe, bg, USE_CUSTOM_MODEL)
             #    save_image(sr_image)
             #    save_image(gt_image, "_gt")
@@ -843,7 +861,7 @@ def get_image_gradients(img):
     grad_y = img[..., 1:, :] - img[..., :-1, :]
     return grad_x, grad_y
 
-def sobel_loss(sr, gt):
+def sobel_loss_old(sr, gt):
     # Kernel di Sobel
     sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32).view(1, 1, 3, 3).cuda()
     sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32).view(1, 1, 3, 3).cuda()
@@ -869,14 +887,104 @@ def sobel_loss(sr, gt):
     
     return F.l1_loss(map_sr, map_gt)
 
-### VISUALIZATION ##
+### LOSS NEW ###
+def sobel_loss(img_pred, img_gt, reduction='mean'):
+    device = img_pred.device  # Dinamico per evitare hardcoding "cuda"
+    
+    # Gestione delle dimensioni per garantire il formato batch a 4D
+    if len(img_pred.shape) == 3:
+        img_pred = img_pred.unsqueeze(0)
+    if len(img_gt.shape) == 3:
+        img_gt = img_gt.unsqueeze(0)
+        
+    B, C, H, W = img_pred.shape
+    
+    # Definizione dei nuclei di Sobel per le direzioni X e Y
+    kernel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32, device=device).view(1, 1, 3, 3)
+    kernel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32, device=device).view(1, 1, 3, 3)
+    
+    # Espansione dei nuclei per elaborare i canali indipendentemente (convoluzione depthwise)
+    kernel_x = kernel_x.repeat(C, 1, 1, 1)
+    kernel_y = kernel_y.repeat(C, 1, 1, 1)
+    
+    # Calcolo dei gradienti per l'immagine predetta
+    grad_x_pred = F.conv2d(img_pred, kernel_x, padding=1, groups=C)
+    grad_y_pred = F.conv2d(img_pred, kernel_y, padding=1, groups=C)
+    magnitude_pred = torch.sqrt(grad_x_pred**2 + grad_y_pred**2 + 1e-8)
+    
+    # Calcolo dei gradienti per l'immagine Ground Truth
+    grad_x_gt = F.conv2d(img_gt, kernel_x, padding=1, groups=C)
+    grad_y_gt = F.conv2d(img_gt, kernel_y, padding=1, groups=C)
+    magnitude_gt = torch.sqrt(grad_x_gt**2 + grad_y_gt**2 + 1e-8)
+    
+    # Calcolo dell'errore assoluto tra le mappe dei gradienti
+    loss_map = torch.abs(magnitude_pred - magnitude_gt)
+    
+    # Gestione della riduzione in base al parametro passato
+    if reduction == 'none':
+        return loss_map
+    elif reduction == 'mean':
+        return loss_map.mean()
+    elif reduction == 'sum':
+        return loss_map.sum()
+    else:
+        raise ValueError(f"Reduction {reduction} non supportata.")
+
+def frequency_loss(img_pred, img_gt):
+    # Calcolo della trasformata di Fourier reale in 2D
+    fft_pred = torch.fft.rfft2(img_pred, dim=(-2, -1))
+    fft_gt = torch.fft.rfft2(img_gt, dim=(-2, -1))
+    
+    # Estrazione delle ampiezze dello spettro frequenziale
+    amp_pred = torch.abs(fft_pred)
+    amp_gt = torch.abs(fft_gt)
+    
+    # Loss basata sulla differenza dello spettro (alte frequenze)
+    return F.l1_loss(amp_pred, amp_gt)
+
+def frequency_loss_hamming(img_pred, img_gt):
+    device = img_pred.device
+    
+    if len(img_pred.shape) == 3:
+        img_pred = img_pred.unsqueeze(0)
+    if len(img_gt.shape) == 3:
+        img_gt = img_gt.unsqueeze(0)
+        
+    B, C, H, W = img_pred.shape
+    
+    # Generazione dei vettori di Hamming monodimensionali
+    win_h = torch.hamming_window(H, periodic=False, device=device)
+    win_w = torch.hamming_window(W, periodic=False, device=device)
+    
+    # Creazione della finestra bidimensionale tramite prodotto esterno
+    window_2d = torch.outer(win_h, win_w) # Forma: [H, W]
+    
+    # Espansione della finestra per il broadcasting con il tensore [B, C, H, W]
+    window_2d = window_2d.unsqueeze(0).unsqueeze(0)
+    
+    # Applicazione della finestra di Hamming prima della trasformata
+    img_pred_windowed = img_pred * window_2d
+    img_gt_windowed = img_gt * window_2d
+    
+    # Trasformata di Fourier reale in 2D
+    fft_pred = torch.fft.rfft2(img_pred_windowed, dim=(-2, -1))
+    fft_gt = torch.fft.rfft2(img_gt_windowed, dim=(-2, -1))
+    
+    # Estrazione delle ampiezze dello spettro
+    amp_pred = torch.abs(fft_pred)
+    amp_gt = torch.abs(fft_gt)
+    
+    return F.l1_loss(amp_pred, amp_gt)
+
+### VISUALIZATION ###
 def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False, show_depth_map=False):    
     print("Generating video")
     test_cameras = scene.getTestCameras()
     frames = []
     if len(test_cameras) == 0:
-        test_cameras = scene.getTestCameras()
-        #test_cameras = test_cameras[::13] # prendiamo 1 ogni 13
+        test_cameras = test_cameras[::13] # prendiamo 1 ogni 13
+    total_cameras = len(test_cameras)
+    current_camera = 0
 
     for viewpoint_cam in test_cameras:
         
@@ -915,16 +1023,22 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
 
         image = image.detach().cpu()
 
+        # Conversione del tensore PyTorch in oggetto PIL Image prima del controllo di salvataggio
         if image.ndim == 3 and image.shape[0] == 3:
-            image = image.permute(1,2,0).numpy()
-            image = (image * 255).clip(0,255).astype('uint8')
-            img = Image.fromarray(image, mode="RGB")
+            image_np = image.permute(1,2,0).numpy()
+            image_np = (image_np * 255).clip(0,255).astype('uint8')
+            img = Image.fromarray(image_np, mode="RGB")
 
         elif image.ndim == 3 and image.shape[0] == 1:
-            image = image[0].numpy()
-            image = (image - image.min()) / (image.max() - image.min() + 1e-8)
-            image = (image * 255).clip(0,255).astype('uint8')
-            img = Image.fromarray(image, mode="L")
+            image_np = image[0].numpy()
+            image_np = (image_np - image_np.min()) / (image_np.max() - image_np.min() + 1e-8)
+            image_np = (image_np * 255).clip(0,255).astype('uint8')
+            img = Image.fromarray(image_np, mode="L")
+
+        # Blocco di salvataggio riposizionato e corretto con array NumPy
+        if current_camera == total_cameras - 1:
+            save_image(image_np, "_last")
+        current_camera = current_camera + 1
 
         frames.append(img)
     
