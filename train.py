@@ -99,7 +99,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=128, upscale_factor=scale_factor, final_size=original_size).cuda()
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=32, upscale_factor=scale_factor, final_size=original_size).cuda()
     #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
     optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-4)
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
@@ -182,15 +182,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
             upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
             image_su = upscale_result["image"]
+            depth_map = upscale_result["depth_map"]
             residual_map = upscale_result["residual_map"]
-            if iteration % 1000 == 0:
-                save_image(residual_map, "_res")
-                save_image(image_su, "_su")
+            
+            #if iteration % 1000 == 0:
+            #    save_image(residual_map, "_res")
+            #    save_image(image_su, "_su")
         
             # --- OTTIMIZZAZIONE UPSCALER (COMPOSITA CON GUIDA GEOMETRICA) ---
             # Bilanciamento dei pesi per guidare l'estrazione delle alte frequenze
             lambda_sobel = 0.1
-            lambda_freq = 0.02
+            lambda_freq = 0.005
 
             # 1. Calcolo MSE pesato spazialmente
             loss_mse_sr = F.mse_loss(image_su, gt_image)
@@ -199,7 +201,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             loss_sobel = sobel_loss(image_su, gt_image)
 
             # 3. Frequency Loss (rimane globale poiché opera nel dominio delle frequenze)
-            loss_ft = frequency_loss_hamming(image_su, gt_image)
+            #loss_ft = frequency_loss_hamming(image_su, gt_image)
+            loss_ft = depth_weighted_frequency_loss(image_su, gt_image, depth_map, alpha=4.0)
 
             # Loss totale combinata
             loss_total_upscale = loss_mse_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft)
@@ -249,7 +252,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             mono_invdepth = viewpoint_cam.invdepthmap.cuda()
             depth_mask = viewpoint_cam.depth_mask.cuda()
 
-            Ll1depth_pure = torch.abs((invDepth  - mono_invdepth) * depth_mask).mean()
+            Ll1depth_pure = torch.abs((invDepth - mono_invdepth) * depth_mask).mean()
             Ll1depth = depth_l1_weight(iteration) * Ll1depth_pure 
             loss += Ll1depth
             Ll1depth = Ll1depth.item()
@@ -535,7 +538,8 @@ def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size,
     #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
 
-    result["image"] = upscale_bicubical(result["image"], original_size)
+    #result["image"] = upscale_bicubical(result["image"], original_size)
+    result["depth_map"] = upscale_bicubical(render_pkg["depth"], original_size)
     return result
 
 def bicubic_upscale_with_gt(render_pkg, camera, scale_factor):
@@ -775,7 +779,7 @@ def cnn_upscale(render_pkg, model):
     image = result_cnn["image"].squeeze(0)
     residual_map = result_cnn["residual_map"].squeeze(0)
 
-    return {"image": image, "residual_map": residual_map}
+    return {"image": image, "depth_map": None, "residual_map": residual_map}
 
 def EDSR_upscale(render_pkg, model):
     image = render_pkg["render"].unsqueeze(0)
@@ -971,6 +975,47 @@ def frequency_loss_hamming(img_pred, img_gt):
     fft_gt = torch.fft.rfft2(img_gt_windowed, dim=(-2, -1))
     
     # Estrazione delle ampiezze dello spettro
+    amp_pred = torch.abs(fft_pred)
+    amp_gt = torch.abs(fft_gt)
+    
+    return F.l1_loss(amp_pred, amp_gt)
+
+def depth_weighted_frequency_loss(img_pred, img_gt, depth_map, alpha=2.0):
+    device = img_pred.device
+    
+    if len(img_pred.shape) == 3:
+        img_pred = img_pred.unsqueeze(0)
+    if len(img_gt.shape) == 3:
+        img_gt = img_gt.unsqueeze(0)
+    if len(depth_map.shape) == 3:
+        depth_map = depth_map.unsqueeze(0)
+        
+    B, C, H, W = img_pred.shape
+    
+    # 1. Normalizzazione della Depth Map tra 0 (vicino) e 1 (lontano) per ogni batch
+    d_min = depth_map.view(B, -1).min(dim=1)[0].view(B, 1, 1, 1)
+    d_max = depth_map.view(B, -1).max(dim=1)[0].view(B, 1, 1, 1)
+    norm_depth = (depth_map - d_min) / (d_max - d_min + 1e-8)
+    
+    # 2. Creazione della mappa di peso (esponenziale per dare più enfasi allo sfondo)
+    # Peso = 1.0 in primo piano, aumenta muovendosi verso lo sfondo
+    weight_map = 1.0 + torch.pow(norm_depth, alpha)
+    
+    # 3. Generazione e applicazione della finestra di Hamming (rimozione artefatti di bordo)
+    win_h = torch.hamming_window(H, periodic=False, device=device)
+    win_w = torch.hamming_window(W, periodic=False, device=device)
+    window_2d = torch.outer(win_h, win_w).unsqueeze(0).unsqueeze(0) # [1, 1, H, W]
+    
+    # 4. Modulazione spaziale: Applichiamo sia Hamming che il peso della profondità
+    # Il peso viene applicato direttamente sulle immagini prima della FFT
+    img_pred_weighted = img_pred * window_2d * weight_map
+    img_gt_weighted = img_gt * window_2d * weight_map
+    
+    # 5. Trasformata di Fourier reale in 2D
+    fft_pred = torch.fft.rfft2(img_pred_weighted, dim=(-2, -1))
+    fft_gt = torch.fft.rfft2(img_gt_weighted, dim=(-2, -1))
+    
+    # 6. Estrazione delle ampiezze e calcolo della loss L1
     amp_pred = torch.abs(fft_pred)
     amp_gt = torch.abs(fft_gt)
     
