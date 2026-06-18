@@ -32,6 +32,7 @@ class GaussianImplicitUpscaler(nn.Module):
             
             # 3 ResBlocks equivalgono a 6 layer convoluzionali stabili
             ResBlock(hidden_dim), # al momento solo 1 che coì siamo veloci e va abbastanza bene
+            ResBlock(hidden_dim),
             
             # Layer finale modificato a kernel_size=3 per eliminare gli artefatti a scacchiera
             nn.Conv2d(hidden_dim, out_channels * (self.upscale_factor ** 2), kernel_size=3, padding=1)

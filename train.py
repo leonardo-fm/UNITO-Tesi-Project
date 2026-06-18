@@ -34,6 +34,7 @@ import numpy as np
 from autoencoder import cnn_model_3 as cnn_model
 from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
+import kornia
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -89,7 +90,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
@@ -191,11 +192,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         
             # --- OTTIMIZZAZIONE UPSCALER (COMPOSITA CON GUIDA GEOMETRICA) ---
             # Bilanciamento dei pesi per guidare l'estrazione delle alte frequenze
-            lambda_sobel = 0.1
-            lambda_freq = 0.005
+            lambda_sobel = 0 # 0.1
+            lambda_freq = 0 # 0.005
+            lambda_spatial = 1 # 0.005
 
             # 1. Calcolo MSE pesato spazialmente
             loss_mse_sr = F.mse_loss(image_su, gt_image)
+
+            image_su_batched = image_su.unsqueeze(0)
+            gt_image_batched = gt_image.unsqueeze(0)
+            loss_ssim_sr = kornia.losses.ssim_loss(image_su_batched, gt_image_batched, window_size=11, max_val=1.0, reduction='mean')
+
+            alpha = 0.25
+            loss_sr = (alpha * loss_mse_sr) + ((1.0 - alpha) * loss_ssim_sr)
 
             # 2. Calcolo Sobel Loss pesata spazialmente
             loss_sobel = sobel_loss(image_su, gt_image)
@@ -204,14 +213,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #loss_ft = frequency_loss_hamming(image_su, gt_image)
             loss_ft = depth_weighted_frequency_loss(image_su, gt_image, depth_map, alpha=4.0)
 
+            loss_spatial = get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=20, save_img=(iteration % 1000 == 0))
+
             # Loss totale combinata
-            loss_total_upscale = loss_mse_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft)
+            loss_total_upscale = loss_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft) + (lambda_spatial * loss_spatial)
 
             optimizer_upscale.zero_grad()
             loss_total_upscale.backward()
             optimizer_upscale.step()
             
-            ema_loss_for_log_cnn = 0.4 * loss_mse_sr.item() + 0.6 * ema_loss_for_log_cnn
+            ema_loss_for_log_cnn = 0.4 * loss_sr.item() + 0.6 * ema_loss_for_log_cnn
             #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
             ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
         ######################
@@ -1021,6 +1032,49 @@ def depth_weighted_frequency_loss(img_pred, img_gt, depth_map, alpha=2.0):
     
     return F.l1_loss(amp_pred, amp_gt)
 
+def get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=50, save_img=False):
+    if image_su.dim() == 3:
+        image_su = image_su.unsqueeze(0)
+        gt_image = gt_image.unsqueeze(0)
+        
+    # 1. Trasformata di Fourier 2D e shift al centro
+    fft_su = torch.fft.fftshift(torch.fft.fft2(image_su, dim=(-2, -1)), dim=(-2, -1))
+    fft_gt = torch.fft.fftshift(torch.fft.fft2(gt_image, dim=(-2, -1)), dim=(-2, -1))
+    
+    B, C, H, W = fft_su.shape
+    
+    # 2. Calcolo del raggio massimo possibile (distanza dal centro al bordo più vicino)
+    # Usiamo il lato minore per garantire che il cerchio rimanga dentro lo spettro
+    max_radius = min(H, W) // 2
+    
+    # 3. Conversione della percentuale in raggio effettivo di pixel
+    # Se inserisci 50, prenderà il 50% del raggio massimo
+    radius = int(max_radius * (percentage / 100.0))
+    
+    # 4. Creazione della maschera passa-alto circolare
+    Y, X = torch.meshgrid(torch.arange(H, device=image_su.device), torch.arange(W, device=image_su.device), indexing='ij')
+    dist = torch.sqrt((X - W//2)**2 + (Y - H//2)**2)
+    high_pass_mask = (dist > radius).float().unsqueeze(0).unsqueeze(0)
+    
+    # 5. Applicazione della maschera
+    high_fft_su = fft_su * high_pass_mask
+    high_fft_gt = fft_gt * high_pass_mask
+    
+    # 6. Trasformata Inversa per ritornare ai pixel
+    high_fft_su_ishift = torch.fft.ifftshift(high_fft_su, dim=(-2, -1))
+    high_fft_gt_ishift = torch.fft.ifftshift(high_fft_gt, dim=(-2, -1))
+    
+    high_freq_img_su = torch.fft.ifft2(high_fft_su_ishift, dim=(-2, -1)).real
+    high_freq_img_gt = torch.fft.ifft2(high_fft_gt_ishift, dim=(-2, -1)).real
+
+    if save_img:
+        save_image(high_freq_img_gt, "_space_gt")
+        save_image(high_freq_img_su, "_space_su")
+    
+    # 7. Calcolo della loss
+    #return F.l1_loss(high_freq_img_su, high_freq_img_gt)
+    return F.mse_loss(high_freq_img_su, high_freq_img_gt)
+
 ### VISUALIZATION ###
 def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False, show_depth_map=False):    
     print("Generating video")
@@ -1446,19 +1500,27 @@ def visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, ta
 
 def save_image(image, postfix=""):
     """
-    Salva un'immagine RGB su disco.
+    Salva un'immagine RGB o scala di grigi su disco.
 
     Args:
-        image: torch.Tensor (H,W,3) oppure (3,H,W), valori in [0,1] o [0,255]
+        image: torch.Tensor o np.ndarray, valori in [0,1] o [0,255]
     """
 
     if isinstance(image, torch.Tensor):
         image = image.detach().cpu()
-
+        
+        # Rimuove tutte le dimensioni fittizie pari a 1 (es. da [1, 1, H, W] a [H, W])
+        if image.ndim > 3:
+            image = image.squeeze()
+            
         if image.ndim == 3 and image.shape[0] == 3:
             image = image.permute(1, 2, 0)
 
         image = image.numpy()
+    
+    # Gestione nel caso in cui l'input sia già un array NumPy con dimensioni extra
+    if isinstance(image, np.ndarray) and image.ndim > 3:
+        image = image.squeeze()
 
     if image.dtype != np.uint8:
         image = np.clip(image, 0, 1)
