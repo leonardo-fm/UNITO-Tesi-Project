@@ -5,9 +5,11 @@ import torch.optim as optim
 import torch.nn.functional as F
 from torchvision import transforms
 from PIL import Image
-import cnn_model_3 as cnn_model
+from autoencoder import cnn_model_5 as cnn_model
 from skimage.metrics import structural_similarity as ssim_fn
 import lpips
+from argparse import ArgumentParser, Namespace
+from EDSR.src.model.edsr import EDSR as edsr
 
 lpips_fn = lpips.LPIPS(net='vgg').cuda().eval()
 
@@ -102,6 +104,62 @@ def sobel_loss(pred, target):
     
     return F.mse_loss(edge_p_x, edge_t_x) + F.mse_loss(edge_p_y, edge_t_y)
 
+def EDSR_upscale(image):
+    args = Namespace(n_resblocks=16, n_feats=64, scale=[4], rgb_range=255, n_colors=3, res_scale=1)
+    model_edsr = edsr(args).cuda()
+    model_edsr.eval()
+    state_dict = torch.load("EDSR/weight/edsr_baseline_x4-6b446fab.pt")
+    model_edsr.load_state_dict(state_dict, strict=True)
+
+    image = image * 255.0
+    result = model_edsr(image)
+    result = result / 255.0
+
+    return result
+
+def get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=50, save_img=False):
+    if image_su.dim() == 3:
+        image_su = image_su.unsqueeze(0)
+        gt_image = gt_image.unsqueeze(0)
+        
+    # 1. Trasformata di Fourier 2D e shift al centro
+    fft_su = torch.fft.fftshift(torch.fft.fft2(image_su, dim=(-2, -1)), dim=(-2, -1))
+    fft_gt = torch.fft.fftshift(torch.fft.fft2(gt_image, dim=(-2, -1)), dim=(-2, -1))
+    
+    B, C, H, W = fft_su.shape
+    
+    # 2. Calcolo del raggio massimo possibile (distanza dal centro al bordo più vicino)
+    # Usiamo il lato minore per garantire che il cerchio rimanga dentro lo spettro
+    max_radius = min(H, W) // 2
+    
+    # 3. Conversione della percentuale in raggio effettivo di pixel
+    # Se inserisci 50, prenderà il 50% del raggio massimo
+    radius = int(max_radius * (percentage / 100.0))
+    
+    # 4. Creazione della maschera passa-alto circolare
+    Y, X = torch.meshgrid(torch.arange(H, device=image_su.device), torch.arange(W, device=image_su.device), indexing='ij')
+    dist = torch.sqrt((X - W//2)**2 + (Y - H//2)**2)
+    high_pass_mask = (dist > radius).float().unsqueeze(0).unsqueeze(0)
+    
+    # 5. Applicazione della maschera
+    high_fft_su = fft_su * high_pass_mask
+    high_fft_gt = fft_gt * high_pass_mask
+    
+    # 6. Trasformata Inversa per ritornare ai pixel
+    high_fft_su_ishift = torch.fft.ifftshift(high_fft_su, dim=(-2, -1))
+    high_fft_gt_ishift = torch.fft.ifftshift(high_fft_gt, dim=(-2, -1))
+    
+    high_freq_img_su = torch.fft.ifft2(high_fft_su_ishift, dim=(-2, -1)).real
+    high_freq_img_gt = torch.fft.ifft2(high_fft_gt_ishift, dim=(-2, -1)).real
+
+    if save_img:
+        save_image(high_freq_img_gt, "_space_gt")
+        save_image(high_freq_img_su, "_space_su")
+    
+    # 7. Calcolo della loss
+    #return F.l1_loss(high_freq_img_su, high_freq_img_gt)
+    return F.mse_loss(high_freq_img_su, high_freq_img_gt)
+
 class LossBalancer:
     def __init__(self, alpha=0.9):
         self.alpha = alpha  # Fattore di smoothing per la media mobile
@@ -125,7 +183,7 @@ class LossBalancer:
         
         return w_mse, w_freq
 
-def run_inference(image_path, output_dir, iterations=500, save_every=20, scale=4, device="cuda"):
+def run_inference(image_path, output_dir, iterations=500, scale=4, device="cuda"):
     device = torch.device(device if torch.cuda.is_available() else "cpu")
     os.makedirs(output_dir, exist_ok=True)
 
@@ -133,44 +191,49 @@ def run_inference(image_path, output_dir, iterations=500, save_every=20, scale=4
     lr_input = downsample(hr_target, scale).to(device)
     final_size = (hr_target.shape[-2], hr_target.shape[-1])
 
-    balancer = LossBalancer(alpha=0.95)
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=128, final_size=final_size).to(device)
-    optimizer = optim.Adam(model.parameters(), lr=0.01)
-    criterion = nn.MSELoss()
+    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, final_size=final_size).to(device)
+    model = cnn_model.EndToEndCNNUpscaler(hidden_dim=64, final_size=final_size).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=0.001)
 
     frames = [] # Qui salviamo i frame in memoria
 
     print(f"Inizio ottimizzazione...")
 
-    #pred = upscale_bicubical(lr_input, final_size)
-
-    for i in range(iterations + 1):
-        optimizer.zero_grad()
-        output_dict = model(lr_input)
-        pred = output_dict["image"] if isinstance(output_dict, dict) else output_dict
-        
-        # 1. Calcolo delle singole componenti
-        l_mse = F.mse_loss(pred, hr_target)
-        l_freq = sobel_loss(pred, hr_target) # Usa la versione logaritmica suggerita prima
-        
-        # 2. Ottenimento pesi dinamici
-        w_mse, w_freq = balancer.get_weights(l_mse, l_freq)
-        
-        # 3. Loss totale bilanciata
-        # Puoi aggiungere un moltiplicatore finale (es. 0.2) per decidere 
-        # quanto la frequenza debba effettivamente incidere rispetto alla struttura
-        total_loss = (l_mse * w_mse) + (l_freq * w_freq * 0.1) 
-        
-        total_loss.backward()
-        optimizer.step()
-
-        if i % 100 == 0:
-            print(f"Iter {i} | W_mse: {w_mse:.2f} | W_freq: {w_freq:.6f} | Loss: {total_loss.item():.6f}")
-            frames.append(tensor_to_pil(pred))
+    pred = upscale_bicubical(lr_input, final_size)
+    #pred = EDSR_upscale(lr_input)
+    #pred = upscale_bicubical(pred, final_size)
+    
+    #for i in range(iterations + 1):
+    #    optimizer.zero_grad()
+    #    output_dict = model(lr_input)
+    #    pred = output_dict["image"] if isinstance(output_dict, dict) else output_dict
+    #    
+    #    l_mse = F.mse_loss(pred, hr_target)
+    #    loss_spatial = get_spatial_high_freq_loss_pct(pred, hr_target, percentage=20)
+#
+    #    lamda = 0.25
+    #    total_loss = (l_mse * lamda) + (loss_spatial * (1 - lamda))
+    #    
+    #    total_loss.backward()
+    #    optimizer.step()
+    #
+    #    if i % (iterations // 10) == 0:
+    #        print(f"Iter {i} | Loss: {total_loss.item():.6f}")
+    #        frames.append(tensor_to_pil(pred))
+#
+    ## --- FINE CICLO DI OTTIMIZZAZIONE ---
+    #
+    ## Sgancia le variabili dal grafo computazionale e svuota la cache di memoria
+    #pred = pred.detach()
+    #hr_target = hr_target.detach()
+    #optimizer.zero_grad(set_to_none=True)
+    #torch.cuda.empty_cache()
 
     # --- OUTPUT FINALE ---
-    evaluate(pred, hr_target)
-
+    # Disabilita il tracciamento dei gradienti per ridurre l'uso di VRAM durante la valutazione
+    with torch.no_grad():
+        evaluate(pred, hr_target)
+    
     # 1. Salva la GIF completa
     if frames:
         gif_path = os.path.join(output_dir, "cnn_training_evolution.gif")
@@ -190,9 +253,8 @@ def run_inference(image_path, output_dir, iterations=500, save_every=20, scale=4
 
 if __name__ == "__main__":
     run_inference(
-        image_path="../data/test_image/test_image_fhd.png", 
-        output_dir="../output_saved", 
-        iterations=5000, 
-        save_every=250, # Più frequente per una GIF fluida
-        scale=4
+        image_path="autoencoder/test_images/bici_1237.JPG", 
+        output_dir="output_saved", 
+        iterations=4000,
+        scale=8
     )
