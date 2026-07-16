@@ -5,11 +5,13 @@ import torch.optim as optim
 import torch.nn.functional as F
 from torchvision import transforms
 from PIL import Image
-from autoencoder import cnn_model_5 as cnn_model
+from cnn_models import cnn_model_v2 as cnn_model
 from skimage.metrics import structural_similarity as ssim_fn
 import lpips
 from argparse import ArgumentParser, Namespace
 from EDSR.src.model.edsr import EDSR as edsr
+import matplotlib.pyplot as plt
+import numpy as np
 
 lpips_fn = lpips.LPIPS(net='vgg').cuda().eval()
 
@@ -117,6 +119,44 @@ def EDSR_upscale(image):
 
     return result
 
+def test_upscaler(model_name, lr_input, scale=4, final_size=None, device="cuda"):
+    """
+    Esegue un modello di super-resolution PRETRAINED e GENERALE (da HuggingFace,
+    via super-image) sull'input LR. Serve a confrontare il modello specializzato
+    (allenato sulla singola immagine) contro i modelli generici.
+
+    Drop-in come EDSR_upscale: prende lr_input (tensor [0,1], (B,3,h,w) o (3,h,w))
+    e ritorna un tensor [0,1] ingrandito di `scale`. Se `final_size` e' fornito,
+    riadatta esattamente a quella dimensione (bicubico) per il confronto pixel-wise.
+
+        pred = test_upscaler("edsr-base", lr_input)                        # x4 nativo
+        pred = test_upscaler("carn-bam", lr_input, final_size=final_size)  # match esatto
+
+    Nomi utili (prefisso 'eugenesiow/' aggiunto in automatico):
+        edsr-base, edsr, carn-bam, rcan-bam, drln, han, msrn, pan, a2n
+    """
+    import super_image  # import lazy: la libreria serve solo per i benchmark
+
+    repo = model_name if "/" in model_name else f"eugenesiow/{model_name}"
+    registry = {n[:-5].lower(): getattr(super_image, n)
+                for n in dir(super_image)
+                if n.endswith("Model") and n != "PreTrainedModel"}
+    arch = repo.split("/")[-1].split("-")[0].lower()
+    if arch not in registry:
+        raise ValueError(f"Architettura '{arch}' non disponibile. Scegli tra: {sorted(registry)}")
+
+    model = registry[arch].from_pretrained(repo, scale=scale).to(device).eval()
+
+    x = lr_input.to(device)
+    if x.dim() == 3:
+        x = x.unsqueeze(0)
+    with torch.no_grad():
+        out = model(x).clamp(0, 1)
+
+    if final_size is not None:
+        out = F.interpolate(out, size=final_size, mode="bicubic", align_corners=False).clamp(0, 1)
+    return out
+
 def get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=50, save_img=False):
     if image_su.dim() == 3:
         image_su = image_su.unsqueeze(0)
@@ -183,6 +223,28 @@ class LossBalancer:
         
         return w_mse, w_freq
 
+def plot_loss_curve(iterations_list, losses_list, output_dir, filename="loss_curve.png", log_scale=True):
+    """Plotta la curva di loss nel tempo e salva il grafico."""
+    fig, ax = plt.subplots(figsize=(10, 6))
+
+    ax.plot(iterations_list, losses_list, linewidth=2, color='#1f77b4', label='Total Loss')
+    ax.set_xlabel('Iteration', fontsize=12)
+    ax.set_ylabel('Loss', fontsize=12)
+    ax.set_title('Loss Curve During Training', fontsize=14, fontweight='bold')
+
+    if log_scale:
+        ax.set_yscale('log')
+
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=11)
+
+    plot_path = os.path.join(output_dir, filename)
+    plt.savefig(plot_path, dpi=150, bbox_inches='tight')
+    plt.close()
+
+    scale_info = "(log scale)" if log_scale else "(linear scale)"
+    print(f"Grafico della loss salvato: {plot_path} {scale_info}")
+
 def run_inference(image_path, output_dir, iterations=500, scale=4, device="cuda"):
     device = torch.device(device if torch.cuda.is_available() else "cpu")
     os.makedirs(output_dir, exist_ok=True)
@@ -191,49 +253,58 @@ def run_inference(image_path, output_dir, iterations=500, scale=4, device="cuda"
     lr_input = downsample(hr_target, scale).to(device)
     final_size = (hr_target.shape[-2], hr_target.shape[-1])
 
-    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, final_size=final_size).to(device)
-    model = cnn_model.EndToEndCNNUpscaler(hidden_dim=64, final_size=final_size).to(device)
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, final_size=final_size).to(device)
+    #model = cnn_model.EndToEndCNNUpscaler(hidden_dim=64, final_size=final_size).to(device)
     optimizer = optim.Adam(model.parameters(), lr=0.001)
 
     frames = [] # Qui salviamo i frame in memoria
+    loss_history = [] # Raccogliamo le loss ad ogni iterazione
+    iterations_list = [] # Raccogliamo gli indici delle iterazioni
 
     print(f"Inizio ottimizzazione...")
 
-    pred = upscale_bicubical(lr_input, final_size)
-    #pred = EDSR_upscale(lr_input)
+    #pred = upscale_bicubical(lr_input, final_size)
+    pred = test_upscaler("edsr", lr_input, scale=scale, final_size=final_size)
     #pred = upscale_bicubical(pred, final_size)
-    
+
     #for i in range(iterations + 1):
     #    optimizer.zero_grad()
     #    output_dict = model(lr_input)
     #    pred = output_dict["image"] if isinstance(output_dict, dict) else output_dict
-    #    
-    #    l_mse = F.mse_loss(pred, hr_target)
+#
+    #    l_mse = F.l1_loss(pred, hr_target)
     #    loss_spatial = get_spatial_high_freq_loss_pct(pred, hr_target, percentage=20)
 #
-    #    lamda = 0.25
+    #    lamda = 0.75
     #    total_loss = (l_mse * lamda) + (loss_spatial * (1 - lamda))
-    #    
+#
     #    total_loss.backward()
     #    optimizer.step()
-    #
+#
+    #    # Raccogliamo la loss ad ogni iterazione
+    #    loss_history.append(total_loss.item())
+    #    iterations_list.append(i)
+#
     #    if i % (iterations // 10) == 0:
     #        print(f"Iter {i} | Loss: {total_loss.item():.6f}")
     #        frames.append(tensor_to_pil(pred))
-#
+
     ## --- FINE CICLO DI OTTIMIZZAZIONE ---
     #
     ## Sgancia le variabili dal grafo computazionale e svuota la cache di memoria
-    #pred = pred.detach()
-    #hr_target = hr_target.detach()
-    #optimizer.zero_grad(set_to_none=True)
-    #torch.cuda.empty_cache()
+    pred = pred.detach()
+    hr_target = hr_target.detach()
+    optimizer.zero_grad(set_to_none=True)
+    torch.cuda.empty_cache()
 
     # --- OUTPUT FINALE ---
     # Disabilita il tracciamento dei gradienti per ridurre l'uso di VRAM durante la valutazione
     with torch.no_grad():
         evaluate(pred, hr_target)
-    
+
+    # 0. Salva il grafico della loss curve
+    plot_loss_curve(iterations_list, loss_history, output_dir, log_scale=False)
+
     # 1. Salva la GIF completa
     if frames:
         gif_path = os.path.join(output_dir, "cnn_training_evolution.gif")
@@ -256,5 +327,5 @@ if __name__ == "__main__":
         image_path="autoencoder/test_images/bici_1237.JPG", 
         output_dir="output_saved", 
         iterations=4000,
-        scale=8
+        scale=4
     )

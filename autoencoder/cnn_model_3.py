@@ -2,53 +2,78 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# Blocco residuo standard
+# Blocco residuo con conv dilatate (padding=dilation per preservare la dimensione)
 class ResBlock(nn.Module):
-    def __init__(self, dim):
+    def __init__(self, dim, dilation=1):
         super().__init__()
         self.conv = nn.Sequential(
-            nn.Conv2d(dim, dim, kernel_size=3, padding=1),
+            nn.Conv2d(dim, dim, kernel_size=3, padding=dilation, dilation=dilation),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Conv2d(dim, dim, kernel_size=3, padding=1)
+            nn.Conv2d(dim, dim, kernel_size=3, padding=dilation, dilation=dilation)
         )
         self.act = nn.LeakyReLU(0.2, inplace=True)
     def forward(self, x):
         return self.act(x + self.conv(x))
 
 class GaussianImplicitUpscaler(nn.Module):
-    def __init__(self, out_channels=3, hidden_dim=64, upscale_factor=2, final_size=(1080, 1920)):
+    def __init__(self, out_channels=3, hidden_dim=64, upscale_factor=2, final_size=(1080, 1920),
+                 num_pos_freqs=6):
         super().__init__()
         self.final_size = final_size
-        
+
         # Calcoliamo il fattore di scala approssimativo (es. 4x)
         # Usiamo PixelShuffle per un upscale neurale vero, non matematico.
-        self.upscale_factor = upscale_factor 
-        
-        # Input (11 canali) -> Output (out_channels * upscale_factor^2)
-        # Questo permette alla rete di generare i pixel mancanti nei canali
-        self.mlp = nn.Sequential(
-            nn.Conv2d(11, hidden_dim, kernel_size=3, padding=1),
-            nn.LeakyReLU(0.2, inplace=True),
-            
-            # 3 ResBlocks equivalgono a 6 layer convoluzionali stabili
-            ResBlock(hidden_dim), # al momento solo 1 che coì siamo veloci e va abbastanza bene
-            ResBlock(hidden_dim),
-            
-            # Layer finale modificato a kernel_size=3 per eliminare gli artefatti a scacchiera
-            nn.Conv2d(hidden_dim, out_channels * (self.upscale_factor ** 2), kernel_size=3, padding=1)
-        )
-        
+        self.upscale_factor = upscale_factor
+
+        # Positional encoding di Fourier: frequenze 2^0..2^(L-1) * pi.
+        # Buffer (non allenato) cosi' segue automaticamente model.to(device).
+        self.num_pos_freqs = num_pos_freqs
+        freqs = 2.0 ** torch.arange(num_pos_freqs) * torch.pi
+        self.register_buffer("pos_freqs", freqs)
+
+        # Canali input: rgb(3) + edges(3) + err(3) + grid grezza(2) + PE(2 coord * 2(sin,cos) * L)
+        in_ch = 3 + 3 + 3 + 2 + (2 * 2 * num_pos_freqs)
+
+        # Conv d'ingresso (head)
+        self.head = nn.Conv2d(in_ch, hidden_dim, kernel_size=3, padding=1)
+        self.head_act = nn.LeakyReLU(0.2, inplace=True)
+
+        # Corpo: ResBlock con dilatazioni crescenti (1, 2) per allargare il
+        # receptive field senza gridding artifact (Hybrid Dilated Convolution).
+        # Li teniamo separati (ModuleList) per poter raccogliere le uscite intermedie.
+        self.blocks = nn.ModuleList([
+            ResBlock(hidden_dim, dilation=1),
+            ResBlock(hidden_dim, dilation=2),
+        ])
+
+        # Global Feature Fusion: fonde le uscite di TUTTI i blocchi (concatenate)
+        # con un 1x1, cosi' la ricostruzione vede sia il dettaglio locale dei primi
+        # blocchi sia il contesto ampio degli ultimi.
+        self.gff = nn.Conv2d(len(self.blocks) * hidden_dim, hidden_dim, kernel_size=1)
+
+        # Layer finale (kernel 3 per limitare gli artefatti a scacchiera)
+        self.tail = nn.Conv2d(hidden_dim, out_channels * (self.upscale_factor ** 2),
+                              kernel_size=3, padding=1)
+
         self.pixel_shuffle = nn.PixelShuffle(self.upscale_factor)
 
-        # Inizializzazione standard
-        for m in self.mlp:
+        # Inizializzazione standard su tutte le conv
+        for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, a=0.2)
                 nn.init.zeros_(m.bias)
-        
-        # L'ultimo layer parte da quasi zero per stabilità
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
+
+        # L'ultimo layer parte da zero per stabilita' (rete = no-op residuo all'inizio)
+        nn.init.zeros_(self.tail.weight)
+        nn.init.zeros_(self.tail.bias)
+
+    def positional_encoding(self, grid):
+        # grid: (B, 2, H, W) con valori in [-1, 1]  ->  (B, 2*2*L, H, W)
+        B, _, H, W = grid.shape
+        # (B, 2, 1, H, W) * (1, 1, L, 1, 1) -> (B, 2, L, H, W)
+        proj = grid.unsqueeze(2) * self.pos_freqs.view(1, 1, -1, 1, 1)
+        enc = torch.cat([torch.sin(proj), torch.cos(proj)], dim=2)  # (B, 2, 2L, H, W)
+        return enc.reshape(B, -1, H, W)
 
     def forward(self, x_lr):
         B, C, H_lr, W_lr = x_lr.shape
@@ -70,9 +95,25 @@ class GaussianImplicitUpscaler(nn.Module):
         x = torch.linspace(-1, 1, W_lr, device=device)
         grid_lr = torch.stack(torch.meshgrid(y, x, indexing='ij'), dim=0).unsqueeze(0).repeat(B, 1, 1, 1)
 
-        # 4. Processamento MLP a BASSA RISOLUZIONE (Velocissimo)
-        inp_lr = torch.cat([x_lr, edges_lr, err_lr, grid_lr], dim=1)
-        res_features = self.mlp(inp_lr)
+        # 3b. Positional encoding di Fourier sulle stesse coordinate
+        pos_enc = self.positional_encoding(grid_lr)
+
+        # 4. Processamento a BASSA RISOLUZIONE (Velocissimo)
+        inp_lr = torch.cat([x_lr, edges_lr, err_lr, grid_lr, pos_enc], dim=1)
+
+        feat = self.head_act(self.head(inp_lr))
+
+        # Scorriamo i blocchi salvando ogni uscita per la Global Feature Fusion
+        x = feat
+        block_outs = []
+        for block in self.blocks:
+            x = block(x)
+            block_outs.append(x)
+
+        # GFF: concat delle uscite dei blocchi -> 1x1 -> global residual con feat
+        fused = self.gff(torch.cat(block_outs, dim=1)) + feat
+
+        res_features = self.tail(fused)
 
         # 5. UPSCALE NEURALE (PixelShuffle)
         # Invece di interpolare, riorganizziamo i canali per creare risoluzione

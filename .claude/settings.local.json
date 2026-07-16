@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(bash /home/gslo/.claude/statusline-command.sh)",
+      "Read(//home/gslo/.local/share/claude/versions/**)"
+    ]
+  }
+}
