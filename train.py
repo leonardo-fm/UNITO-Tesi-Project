@@ -31,7 +31,8 @@ from torchvision import transforms
 import random
 import math
 import numpy as np
-from autoencoder import cnn_model_3 as cnn_model
+from cnn_models import cnn_model_v3 as cnn_model
+from cnn_models.learnable_downsampler import LearnableDownsampler
 from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
 import kornia
@@ -60,9 +61,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         sys.exit(f"Trying to use sparse adam but it is not installed, please install the correct rasterizer using pip install [3dgs_accel].")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    autoencoder = BicubicSR_AI().to(device)
-    optimizer_autoencoder = torch.optim.Adam(autoencoder.parameters(), lr=1e-4)
-    torch.autograd.set_detect_anomaly(True)
+    #autoencoder = BicubicSR_AI().to(device)
+    #optimizer_autoencoder = torch.optim.Adam(autoencoder.parameters(), lr=1e-4)
+    #torch.autograd.set_detect_anomaly(True)
 
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
@@ -86,11 +87,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     viewpoint_indices = list(range(len(viewpoint_stack)))
     ema_loss_for_log = 0.0
     ema_loss_for_log_cnn = 0.0
-    ema_Ll1depth_for_log = 0.0
+    ema_Ll1depth_for_log = 0.0 
 
     ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
@@ -100,21 +101,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=32, upscale_factor=scale_factor, final_size=original_size).cuda()
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
+                final_size=original_size, scene_extent=scene.cameras_extent).cuda()
+    #downsampler = LearnableDownsampler(scale=scale_factor, hidden=32, n_blocks=2).cuda()
     #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
-    optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-4)
+    optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-3)
+    #optimizer_downsampler = torch.optim.Adam(downsampler.parameters(), lr=1e-4)
     residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
     print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}\n|patch_size={patch_size}")
-    torch.autograd.set_detect_anomaly(True)
+    #torch.autograd.set_detect_anomaly(True)
 
     maker = GifMaker()
 
-    args = Namespace(n_resblocks=16, n_feats=64, scale=[4], rgb_range=255, n_colors=3, res_scale=1)
-    model_edsr = edsr(args).cuda()
-    model_edsr.eval()
-    state_dict = torch.load("EDSR/weight/edsr_baseline_x4-6b446fab.pt")
-    model_edsr.load_state_dict(state_dict, strict=True)
+    if USE_CUSTOM_MODEL:
+        model_edsr = None
+    #    args = Namespace(n_resblocks=16, n_feats=64, scale=[4], rgb_range=255, n_colors=3, res_scale=1)
+    #    model_edsr = edsr(args).cuda()
+    #    model_edsr.eval()
+    #    state_dict = torch.load("EDSR/weight/edsr_baseline_x4-6b446fab.pt")
+    #    model_edsr.load_state_dict(state_dict, strict=True)
     ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -170,62 +176,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #    print(patch_size)
             patch_offset = calculate_offsets_range_from_norm((random.random(), random.random()), patch_size)
 
+        #### 3DGS ####
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, 
                                 separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor, patch_size=patch_size, patch_offset=patch_offset)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
         
-        image_su = None
         gt_image = viewpoint_cam.original_image.cuda()
 
-        #### UPSCALE FUNC ####
-        if USE_CUSTOM_MODEL:
-            #    maker.process_image(image)
-            render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
-            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
-            image_su = upscale_result["image"]
-            depth_map = upscale_result["depth_map"]
-            residual_map = upscale_result["residual_map"]
-            
-            #if iteration % 1000 == 0:
-            #    save_image(residual_map, "_res")
-            #    save_image(image_su, "_su")
-        
-            # --- OTTIMIZZAZIONE UPSCALER (COMPOSITA CON GUIDA GEOMETRICA) ---
-            # Bilanciamento dei pesi per guidare l'estrazione delle alte frequenze
-            lambda_sobel = 0 # 0.1
-            lambda_freq = 0 # 0.005
-            lambda_spatial = 1 # 0.005
-
-            # 1. Calcolo MSE pesato spazialmente
-            loss_mse_sr = F.mse_loss(image_su, gt_image)
-
-            image_su_batched = image_su.unsqueeze(0)
-            gt_image_batched = gt_image.unsqueeze(0)
-            loss_ssim_sr = kornia.losses.ssim_loss(image_su_batched, gt_image_batched, window_size=11, max_val=1.0, reduction='mean')
-
-            alpha = 0.25
-            loss_sr = (alpha * loss_mse_sr) + ((1.0 - alpha) * loss_ssim_sr)
-
-            # 2. Calcolo Sobel Loss pesata spazialmente
-            loss_sobel = sobel_loss(image_su, gt_image)
-
-            # 3. Frequency Loss (rimane globale poiché opera nel dominio delle frequenze)
-            #loss_ft = frequency_loss_hamming(image_su, gt_image)
-            loss_ft = depth_weighted_frequency_loss(image_su, gt_image, depth_map, alpha=4.0)
-
-            loss_spatial = get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=20, save_img=(iteration % 1000 == 0))
-
-            # Loss totale combinata
-            loss_total_upscale = loss_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft) + (lambda_spatial * loss_spatial)
-
-            optimizer_upscale.zero_grad()
-            loss_total_upscale.backward()
-            optimizer_upscale.step()
-            
-            ema_loss_for_log_cnn = 0.4 * loss_sr.item() + 0.6 * ema_loss_for_log_cnn
-            #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
-            ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
-        ######################
+        #upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
+        #image_su = upscale_result["image"]
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
@@ -239,19 +198,24 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 image = image * alpha_mask
 
         # Loss
-        sr_image = image
+        lr_image = image
+        lr_target = gt_image
 
         if USE_CUSTOM_MODEL:
             #gt_image = crop_gt_image(gt_image, image, patch_size, patch_offset)
             #gt_image = upscale_bicubical(gt_image, original_size, ignore=True)
-            gt_image = downscale(gt_image, image.shape[-2:])
+            lr_target = downscale(gt_image, image.shape[-2:])
+            # Downsampler
+            #Ht, Wt = image.shape[-2:]
+            #gt_crop = gt_image[:, :Ht * scale_factor, :Wt * scale_factor]
+            #lr_target = downsampler(gt_crop.unsqueeze(0)).squeeze(0)
 
-        Ll1 = l1_loss(sr_image, gt_image)
+        Ll1 = l1_loss(lr_image, lr_target)
 
         if FUSED_SSIM_AVAILABLE:
-            ssim_value = fused_ssim(sr_image.unsqueeze(0), gt_image.unsqueeze(0))
+            ssim_value = fused_ssim(lr_image.unsqueeze(0), lr_target.unsqueeze(0))
         else:
-            ssim_value = ssim(sr_image, gt_image)
+            ssim_value = ssim(lr_image, lr_target)
 
         # Loss function
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
@@ -271,6 +235,80 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             Ll1depth = 0
 
         loss.backward()
+        ##############
+
+        image_su = None
+
+        #upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model, None, iteration)
+        #image_su = upscale_result["image"]
+
+        #### UPSCALE FUNC ####
+        if USE_CUSTOM_MODEL:
+            #maker.process_image(image)
+            render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
+            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
+            image_su = upscale_result["image"]
+            depth_map = upscale_result["depth_map"]
+            residual_map = upscale_result["residual_map"]
+            #lr_input = downscale(gt_image, image.shape[-2:]).unsqueeze(0)
+            #image_su = model(lr_input)["image"].squeeze(0)
+            
+            #if iteration % 1000 == 0:
+            #    save_image(residual_map, "_res")
+            #    save_image(image_su, "_su")
+        
+            # --- OTTIMIZZAZIONE UPSCALER (COMPOSITA CON GUIDA GEOMETRICA) ---
+            # Bilanciamento dei pesi per guidare l'estrazione delle alte frequenze
+            lambda_sobel = 0 # 0.1
+            lambda_freq = 0 # 0.005
+            lambda_spatial = 1 # 0.005
+        
+            # 1. Calcolo MSE pesato spazialmente
+            loss_sr = F.l1_loss(image_su, gt_image)
+        
+            #image_su_batched = image_su.unsqueeze(0)
+            #gt_image_batched = gt_image.unsqueeze(0)
+            #loss_ssim_sr = kornia.losses.ssim_loss(image_su_batched, gt_image_batched, window_size=11, max_val=1.0, reduction='mean')
+            #
+            #alpha = 0.25
+            #loss_sr = (alpha * loss_mse_sr) + ((1.0 - alpha) * loss_ssim_sr)
+        
+            # 2. Calcolo Sobel Loss pesata spazialmente
+            #loss_sobel = sobel_loss(image_su, gt_image)
+        
+            # 3. Frequency Loss (rimane globale poiché opera nel dominio delle frequenze)
+            #loss_ft = frequency_loss_hamming(image_su, gt_image)
+            #loss_ft = depth_weighted_frequency_loss(image_su, gt_image, depth_map, alpha=4.0)
+        
+            loss_spatial = get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=20)#, save_img=(iteration % 1000 == 0))
+        
+            # Loss totale combinata
+            #loss_total_upscale = loss_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft) + (lambda_spatial * loss_spatial)
+            lambda_loss = 0.75
+            loss_total_upscale = (loss_sr * lambda_loss) + (loss_spatial * (1 - lambda_loss))
+        
+            optimizer_upscale.zero_grad()
+            loss_total_upscale.backward()
+            optimizer_upscale.step()
+            
+            ema_loss_for_log_cnn = 0.4 * loss_sr.item() + 0.6 * ema_loss_for_log_cnn
+            #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
+            ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
+        ######################
+
+        ##### DOWNSAMPLER - UPSCALE ####
+        #if USE_CUSTOM_MODEL and iteration % 10 == 0:
+        #    hr_from_lr = model(gt_image.unsqueeze(0))["image"].squeeze(0)
+        #
+        #    loss_sr = F.l1_loss(hr_from_lr, gt_image)
+        #    loss_spatial = get_spatial_high_freq_loss_pct(hr_from_lr, gt_image, percentage=20)
+        #    lambda_loss = 0.75
+        #    loss_total_up_down = (loss_sr * lambda_loss) + (loss_spatial * (1 - lambda_loss))
+        #
+        #    optimizer_downsampler.zero_grad()
+        #    loss_total_up_down.backward()
+        #    optimizer_downsampler.step()
+        ################################
 
         iter_end.record()
 
@@ -278,15 +316,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # Progress bar
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
             #ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
-            ema_psnr_for_log = 10 * torch.log10(1**2 / F.mse_loss(sr_image, gt_image))
+            ema_psnr_for_log = 10 * torch.log10(1**2 / F.mse_loss(lr_image, lr_target))
 
             if iteration % 10 == 0:
                 if USE_CUSTOM_MODEL:
                     postfix_dict = {
-                        "Loss": f"{ema_loss_for_log:.3f}",
-                        "Loss_cnn": f"{ema_loss_for_log_cnn:.3f}",
+                        "L": f"{ema_loss_for_log:.3f}",
+                        "L_C": f"{ema_loss_for_log_cnn:.3f}",
                         #"Depth Loss": f"{ema_Ll1depth_for_log:.7f}",
-                        "PSNR": f"{ema_psnr_for_log:.2f}", # aggiungere _cnn per quando c e cnn
+                        "PSNR": f"{ema_psnr_for_log:.2f}",
+                        #"PSNR_C": f"{ema_psnr_for_log_cnn:.2f}",
                         "NG": f"{gaussians.get_xyz.shape[0]}"
                     }
                 else:
@@ -308,33 +347,40 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #    save_image(sr_image)
             #    save_image(gt_image, "_gt")
             #    generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
-            #    #visualize_gradient(render_pkg, tangent=True, sample_step=2, vector_scale=0.4)
-            #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
-            #    #save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
-            #    evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
-            #    #visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, tangent=True, sample_step=10, vector_scale=1.0)
+            #    visualize_gradient(render_pkg, tangent=True, sample_step=2, vector_scale=0.4)
+            #    generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
+            #    save_pixel_debug(render_pkg["custom_viewspace_points"], render_pkg["render"])
+            #    evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
+            #    visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, tangent=True, sample_step=10, vector_scale=1.0)
             #    sys.exit(0)
 
             # Log and save
             # si rompe per via del pezzo in più di tangent
             #training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
             if (iteration in saving_iterations):
+                
+                gt_image = viewpoint_cam.original_image.cuda()
+                save_image(gt_image, "_gt")
+                
                 if USE_CUSTOM_MODEL:
                     sr_image = image_su
-                    gt_image = viewpoint_cam.original_image.cuda()
-
+                    save_image(sr_image)
+                    save_depth(depth_map)
+                else:
+                    save_image(lr_image)
+                    save_depth(render_pkg["depth"])
+                
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
-                #scene.save(iteration)  
-                #evaluate_single_camera(sr_image, gt_image)
-                save_image(sr_image)
-                save_image(gt_image, "_gt")
+                #scene.save(iteration)
                 #maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
-                evaluate_dataset(scene, render, pipe, bg, USE_CUSTOM_MODEL)
-                ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
+                evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
+                #evaluate_dataset_on_gt(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
                 generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
-                if USE_CUSTOM_MODEL and True:
+                #evaluate_single_camera(sr_image, gt_image)
+                ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
+                #if USE_CUSTOM_MODEL:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
-                    sys.exit(0)
+                sys.exit(0)
 
             # Densification
             if iteration < opt.densify_until_iter:                    
@@ -544,8 +590,13 @@ def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size,
     #if iteration < 4000:
     #else:
     
+    if camera.alpha_mask is not None:
+        alpha_mask = camera.alpha_mask.cuda()
+        alpha_mask = downscale(alpha_mask, render_pkg["render"].shape[-2:])
+        render_pkg["render"] = render_pkg["render"] * alpha_mask
+
     #result = EDSR_upscale(render_pkg, model_edsr)
-    result = cnn_upscale(render_pkg, model)
+    result = cnn_upscale(render_pkg, model, camera)
     #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
 
@@ -775,7 +826,7 @@ def build_gradient_map(render_pkg, gaussians, camera):
 
     return grad_map
 
-def cnn_upscale(render_pkg, model):
+def cnn_upscale(render_pkg, model, camera=None):
     image = render_pkg["render"].unsqueeze(0)
     #depth = render_pkg["depth"].unsqueeze(0)
     
@@ -1530,6 +1581,39 @@ def save_image(image, postfix=""):
     img.save(f"output_saved/image{postfix}.png")
     print("Immagine crop salvata")
 
+def save_depth(depth, postfix=""):
+    """
+    Salva una depth map su disco (normalizzata min-max in scala di grigi).
+
+    Args:
+        depth: torch.Tensor o np.ndarray, shape [1,1,H,W] / [1,H,W] / [H,W],
+               valori in range arbitrario (profondità metrica).
+    """
+
+    if isinstance(depth, torch.Tensor):
+        depth = depth.detach().cpu()
+
+        # Rimuove tutte le dimensioni fittizie pari a 1 (es. da [1, 1, H, W] a [H, W])
+        if depth.ndim > 2:
+            depth = depth.squeeze()
+
+        depth = depth.numpy()
+
+    if isinstance(depth, np.ndarray) and depth.ndim > 2:
+        depth = depth.squeeze()
+
+    # Normalizzazione min-max a [0,1] (la depth non è già in [0,1])
+    dmin, dmax = depth.min(), depth.max()
+    if dmax - dmin > 1e-8:
+        depth = (depth - dmin) / (dmax - dmin)
+    else:
+        depth = np.zeros_like(depth)
+
+    depth = (depth * 255).astype(np.uint8)
+
+    img = Image.fromarray(depth)  # 'L' grayscale
+    img.save(f"output_saved/depth{postfix}.png")
+
 class GifMaker:
     def __init__(self):
         # Buffer interno per memorizzare gli oggetti Image
@@ -1586,6 +1670,10 @@ lpips_fn = lpips.LPIPS(net='vgg').cuda().eval()
 
 def compute_metrics(image, gt):
     # image, gt: [3, H, W] in [0,1]
+    # Il render grezzo del rasterizzatore puo' uscire da [0,1] (cielo, alte luci):
+    # senza clamp lo sforo entra nell'MSE al quadrato e affossa il PSNR.
+    image = image.clamp(0.0, 1.0)
+    gt = gt.clamp(0.0, 1.0)
 
     mse = torch.mean((image - gt) ** 2)
     psnr = -10.0 * torch.log10(mse)
@@ -1594,26 +1682,68 @@ def compute_metrics(image, gt):
     image_np = image.detach().cpu().permute(1, 2, 0).numpy()
     gt_np = gt.detach().cpu().permute(1, 2, 0).numpy()
 
-    ssim_val = ssim_fn(image_np, gt_np, data_range=1.0, channel_axis=2)
+    # Finestra gaussiana 11x11 sigma=1.5: e' la convenzione usata in 3DGS/NeRF,
+    # i default di skimage (finestra uniforme 7x7) danno numeri non confrontabili.
+    ssim_val = ssim_fn(image_np, gt_np, data_range=1.0, channel_axis=2,
+                       gaussian_weights=True, sigma=1.5, use_sample_covariance=False)
 
-    lpips_val = lpips_fn(image.unsqueeze(0), gt.unsqueeze(0)).item()
+    # lpips.LPIPS si aspetta input in [-1,1]: con immagini in [0,1] serve normalize=True.
+    lpips_val = lpips_fn(image.unsqueeze(0), gt.unsqueeze(0), normalize=True).item()
 
     return psnr.item(), ssim_val.item(), lpips_val
 
 # usare questo per farlo fuznionare: python train.py -s data/bicycle/images_8 --eval
-def evaluate_dataset(scene, render_func, pipe, background, USE_CUSTOM_MODEL):
+def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size):
     psnr_list = []
     ssim_list = []
     lpips_list = []
 
     # tipicamente scene.getTestCameras() nel repo 3DGS
-    test_cameras = scene.getTestCameras()
+    test_cameras = scene.getTestCameras() 
     print(f"Test Cameras: {test_cameras}")
 
     for cam in tqdm(test_cameras, desc="Evaluating"):
-        render_pkg = render_func(cam, scene.gaussians, pipe, background, USE_CUSTOM_MODEL)
-        image = render_pkg["render"]
         gt_image = cam.original_image.cuda()
+        
+        render_pkg = render_func(cam, scene.gaussians, pipe, background, USE_CUSTOM_MODEL, scale_factor=scale_factor)
+        image = render_pkg["render"]
+        
+        if USE_CUSTOM_MODEL:
+            upscale_result = upscale_function(render_pkg, scene.gaussians, cam, scale_factor, original_size, model, None, None)
+            image = upscale_result["image"]
+
+        psnr, ssim, lpips_val = compute_metrics(image, gt_image)
+
+        psnr_list.append(psnr)
+        ssim_list.append(ssim)
+        lpips_list.append(lpips_val)
+
+    print("---- Evaluation Results ----")
+    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
+
+def evaluate_dataset_on_gt(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size):
+    psnr_list = []
+    ssim_list = []
+    lpips_list = []
+
+    # tipicamente scene.getTestCameras() nel repo 3DGS
+    test_cameras = scene.getTestCameras() 
+    print(f"Test Cameras: {test_cameras}")
+
+    for cam in tqdm(test_cameras, desc="Evaluating"):
+        gt_image = cam.original_image.cuda()
+
+        if USE_CUSTOM_MODEL:
+            # stesso input del training: GT ridotta, non il render
+            H_lr = cam.image_height // scale_factor
+            W_lr = cam.image_width // scale_factor
+            lr_input = downscale(gt_image, (H_lr, W_lr)).unsqueeze(0)
+            image = model(lr_input)["image"].squeeze(0)
+        else:
+            # separate_sh come in training, per usare lo stesso percorso del rasterizzatore
+            image = render_func(cam, scene.gaussians, pipe, background, USE_CUSTOM_MODEL,
+                                scale_factor=scale_factor,
+                                separate_sh=SPARSE_ADAM_AVAILABLE)["render"]
 
         psnr, ssim, lpips_val = compute_metrics(image, gt_image)
 

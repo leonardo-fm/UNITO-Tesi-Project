@@ -2,7 +2,10 @@
   "permissions": {
     "allow": [
       "Bash(bash /home/gslo/.claude/statusline-command.sh)",
-      "Read(//home/gslo/.local/share/claude/versions/**)"
+      "Read(//home/gslo/.local/share/claude/versions/**)",
+      "Bash(conda env *)",
+      "Read(//home/gslo/miniconda3/**)",
+      "Read(//home/gslo/anaconda3/**)"
     ]
   }
 }

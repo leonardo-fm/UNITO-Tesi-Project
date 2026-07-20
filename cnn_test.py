@@ -7,7 +7,7 @@ from torchvision import transforms
 from PIL import Image
 from cnn_models import cnn_model_v2 as cnn_model
 from skimage.metrics import structural_similarity as ssim_fn
-import lpips
+import lpips    
 from argparse import ArgumentParser, Namespace
 from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
@@ -253,7 +253,7 @@ def run_inference(image_path, output_dir, iterations=500, scale=4, device="cuda"
     lr_input = downsample(hr_target, scale).to(device)
     final_size = (hr_target.shape[-2], hr_target.shape[-1])
 
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, final_size=final_size).to(device)
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, final_size=final_size, upscale_factor=scale).to(device)
     #model = cnn_model.EndToEndCNNUpscaler(hidden_dim=64, final_size=final_size).to(device)
     optimizer = optim.Adam(model.parameters(), lr=0.001)
 
@@ -264,30 +264,30 @@ def run_inference(image_path, output_dir, iterations=500, scale=4, device="cuda"
     print(f"Inizio ottimizzazione...")
 
     #pred = upscale_bicubical(lr_input, final_size)
-    pred = test_upscaler("edsr", lr_input, scale=scale, final_size=final_size)
+    #pred = test_upscaler("edsr", lr_input, scale=scale, final_size=final_size)
     #pred = upscale_bicubical(pred, final_size)
 
-    #for i in range(iterations + 1):
-    #    optimizer.zero_grad()
-    #    output_dict = model(lr_input)
-    #    pred = output_dict["image"] if isinstance(output_dict, dict) else output_dict
-#
-    #    l_mse = F.l1_loss(pred, hr_target)
-    #    loss_spatial = get_spatial_high_freq_loss_pct(pred, hr_target, percentage=20)
-#
-    #    lamda = 0.75
-    #    total_loss = (l_mse * lamda) + (loss_spatial * (1 - lamda))
-#
-    #    total_loss.backward()
-    #    optimizer.step()
-#
-    #    # Raccogliamo la loss ad ogni iterazione
-    #    loss_history.append(total_loss.item())
-    #    iterations_list.append(i)
-#
-    #    if i % (iterations // 10) == 0:
-    #        print(f"Iter {i} | Loss: {total_loss.item():.6f}")
-    #        frames.append(tensor_to_pil(pred))
+    for i in range(iterations + 1):
+        optimizer.zero_grad()
+        output_dict = model(lr_input)
+        pred = output_dict["image"] if isinstance(output_dict, dict) else output_dict
+
+        l_mse = F.l1_loss(pred, hr_target)
+        loss_spatial = get_spatial_high_freq_loss_pct(pred, hr_target, percentage=20)
+
+        lambda_loss = 0.75
+        total_loss = (l_mse * lambda_loss) + (loss_spatial * (1 - lambda_loss))
+
+        total_loss.backward()
+        optimizer.step()
+
+        # Raccogliamo la loss ad ogni iterazione
+        loss_history.append(total_loss.item())
+        iterations_list.append(i)
+
+        if i % (iterations // 10) == 0:
+            print(f"Iter {i} | Loss: {total_loss.item():.6f}")
+            frames.append(tensor_to_pil(pred))
 
     ## --- FINE CICLO DI OTTIMIZZAZIONE ---
     #
@@ -303,7 +303,7 @@ def run_inference(image_path, output_dir, iterations=500, scale=4, device="cuda"
         evaluate(pred, hr_target)
 
     # 0. Salva il grafico della loss curve
-    plot_loss_curve(iterations_list, loss_history, output_dir, log_scale=False)
+    plot_loss_curve(iterations_list, loss_history, output_dir, log_scale=True)
 
     # 1. Salva la GIF completa
     if frames:
