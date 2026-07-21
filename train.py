@@ -103,6 +103,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     
     model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
                 final_size=original_size, scene_extent=scene.cameras_extent).cuda()
+    ITERATION_SWAP = 6000
     #downsampler = LearnableDownsampler(scale=scale_factor, hidden=32, n_blocks=2).cuda()
     #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
     optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-3)
@@ -239,19 +240,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         image_su = None
 
-        #upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model, None, iteration)
-        #image_su = upscale_result["image"]
+        upscale_result = bicubic_upscale_with_gt(render_pkg, viewpoint_cam, scale_factor)
+        image_su = upscale_result["image"]
 
         #### UPSCALE FUNC ####
-        if USE_CUSTOM_MODEL:
+        if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
             #maker.process_image(image)
-            render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
-            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
-            image_su = upscale_result["image"]
-            depth_map = upscale_result["depth_map"]
-            residual_map = upscale_result["residual_map"]
-            #lr_input = downscale(gt_image, image.shape[-2:]).unsqueeze(0)
-            #image_su = model(lr_input)["image"].squeeze(0)
+            if iteration <= ITERATION_SWAP:
+                lr_input = downscale(gt_image, image.shape[-2:]).unsqueeze(0)
+                image_su = model(lr_input)["image"].squeeze(0)
+            else:
+                render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
+                upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
+                image_su = upscale_result["image"]
+                depth_map = upscale_result["depth_map"]
+                residual_map = upscale_result["residual_map"]
             
             #if iteration % 1000 == 0:
             #    save_image(residual_map, "_res")
@@ -284,7 +287,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         
             # Loss totale combinata
             #loss_total_upscale = loss_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft) + (lambda_spatial * loss_spatial)
-            lambda_loss = 0.75
+            lambda_loss = 1 
             loss_total_upscale = (loss_sr * lambda_loss) + (loss_spatial * (1 - lambda_loss))
         
             optimizer_upscale.zero_grad()
