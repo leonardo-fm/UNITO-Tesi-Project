@@ -91,7 +91,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_Ll1depth_for_log = 0.0 
 
     ################## COSE MIE ###################
-    USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
+    USE_CUSTOM_MODEL = False # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
     scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
@@ -404,44 +404,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
+                    gaussians_residual = None
                     if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
-                        # === VOTO DI MAGGIORANZA 2-su-3: gradiente 3DGS, deficit di contrasto, footprint ===
-                        # media multi-vista del residuo CNN accumulato (analogo di xyz_gradient_accum/denom)
-                        res = torch.nan_to_num(gaussians.residual_accum / gaussians.denom_cnn).view(-1)
-
-                        # gradiente 3DGS accumulato (stesso che densify_and_prune ricalcola dentro)
-                        g = torch.nan_to_num((gaussians.xyz_gradient_accum / gaussians.denom).norm(dim=-1))
-
-                        # selettivita' di riferimento: la frazione che il criterio 3DGS avrebbe preso.
-                        # Ogni votante viene sogliato al proprio quantile (1-frac) -> stessa severita'.
-                        frac = (g >= opt.densify_grad_threshold).float().mean().clamp(min=1e-6, max=1.0)
-                        q = (1.0 - frac).clamp(0.0, 1.0).item()
-
-                        # voto 1: gradiente 3DGS (errore fotometrico LR)
-                        vote_grad = g >= opt.densify_grad_threshold
-
-                        # voto 2: deficit di contrasto accumulato (texture GT persa dal render+CNN);
-                        # candidate solo le viste almeno una volta nella finestra
-                        seen = gaussians.denom_cnn.view(-1) > 0
-                        res_seen = res[seen]
-                        vote_res = seen & (res >= torch.quantile(res_seen, q)) if res_seen.numel() > 0 else torch.zeros_like(seen)
-
-                        # voto 3: footprint screen-space (max_radii2D: gia' accumulato per finestra,
-                        # azzerato a ogni postfix) — splat giganti = zona trascurata, cieco al contrasto
-                        f = gaussians.max_radii2D.float().view(-1)
-                        on_screen = f > 0
-                        f_seen = f[on_screen]
-                        vote_foot = on_screen & (f >= torch.quantile(f_seen, q)) if f_seen.numel() > 0 else torch.zeros_like(on_screen)
-
-                        votes = vote_grad.int() + vote_res.int() + vote_foot.int()
-                        selected = votes >= 2
-
-                        # codifica del verdetto nella colonna 3: sopra soglia se maggioranza, 0 altrimenti
-                        gaussians_residual = torch.zeros((g.shape[0], 4), device=g.device)
-                        gaussians_residual[:, 3] = torch.where(selected, opt.densify_grad_threshold * 2.0, 0.0)
-                        #print(f"[DENSIFY] frac {frac:.4f}  grad {int(vote_grad.sum())}  res {int(vote_res.sum())}  foot {int(vote_foot.sum())}  sel {int(selected.sum())}")
-                    else:
-                        gaussians_residual = None
+                        gaussians_residual = compute_densify_verdict(gaussians, opt.densify_grad_threshold)
 
                     extent = scene.cameras_extent
                     if USE_CUSTOM_MODEL:
@@ -1207,6 +1172,48 @@ def contrast_deficit_map(image_su, gt_image, window_size=11, eps=0.01):
     deficit = (sigma_gt - sigma_su).clamp(min=0) / (sigma_gt + eps)
     return deficit.mean(1)  # [1,H,W]
 
+def compute_densify_verdict(gaussians, grad_threshold):
+    """Fusione dei segnali di densificazione: gradiente 3DGS necessario,
+    deficit di contrasto e footprint come confermatori in OR.
+
+    - voto 1, gradiente 3DGS accumulato: unica soglia ASSOLUTA (auto-limitante:
+      a scena convergente smette di selezionare -> niente esplosione).
+    - voto 2, deficit di contrasto accumulato multi-vista (residual_accum/denom_cnn):
+      texture GT persa dal render+CNN; candidate solo le viste nella finestra.
+    - voto 3, footprint screen-space (max_radii2D, gia' accumulato per finestra):
+      splat giganti = zona trascurata; cieco al contrasto.
+    I confermatori sono sogliati al quantile 1-frac del proprio segnale, dove frac
+    e' la selettivita' del criterio 3DGS -> stessa severita' individuale.
+    NB: il 2-su-3 puro esplode a downscale alti (la coppia deficit+footprint e'
+    tutta a quantile, relativa, e si autoconferma per sempre).
+
+    Ritorna il tensore [N,4] atteso da densify_and_clone/split: colonna 3 =
+    grad_threshold*2 se la gaussiana e' selezionata, 0 altrimenti.
+    """
+    res = torch.nan_to_num(gaussians.residual_accum / gaussians.denom_cnn).view(-1)
+    g = torch.nan_to_num((gaussians.xyz_gradient_accum / gaussians.denom).norm(dim=-1))
+
+    frac = (g >= grad_threshold).float().mean().clamp(min=1e-6, max=1.0)
+    q = (1.0 - frac).clamp(0.0, 1.0).item()
+
+    vote_grad = g >= grad_threshold
+
+    seen = gaussians.denom_cnn.view(-1) > 0
+    res_seen = res[seen]
+    vote_res = seen & (res >= torch.quantile(res_seen, q)) if res_seen.numel() > 0 else torch.zeros_like(seen)
+
+    f = gaussians.max_radii2D.float().view(-1)
+    on_screen = f > 0
+    f_seen = f[on_screen]
+    vote_foot = on_screen & (f >= torch.quantile(f_seen, q)) if f_seen.numel() > 0 else torch.zeros_like(on_screen)
+
+    selected = vote_grad & (vote_res | vote_foot)
+
+    verdict = torch.zeros((g.shape[0], 4), device=g.device)
+    verdict[:, 3] = torch.where(selected, grad_threshold * 2.0, torch.zeros_like(g))
+    #print(f"[DENSIFY] frac {frac:.4f}  grad {int(vote_grad.sum())}  res {int(vote_res.sum())}  foot {int(vote_foot.sum())}  sel {int(selected.sum())}")
+    return verdict
+
 ### VISUALIZATION ###
 def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False, show_depth_map=False):    
     print("Generating video")
@@ -1800,7 +1807,7 @@ def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MOD
         lpips_list.append(lpips_val)
 
     print("---- Evaluation Results ----")
-    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
+    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}\nNG: {scene.gaussians.get_xyz.shape[0]}")
 
 def evaluate_dataset_on_gt(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size):
     psnr_list = []

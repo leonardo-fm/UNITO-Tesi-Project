@@ -1,23 +1,34 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 # ============================================================================
-# v3_VE = v3 ma con VIEW ENCODING grezzo al posto del positional encoding
+# v3_VE = template v2, ma il side-channel geometrico e' un VIEW ENCODING:
+# la direzione di vista per-pixel grezza (3 canali, raggio unitario
+# camera->pixel in coordinate mondo), al posto del PE di Fourier di v2/v3.
 #
-#   v3:    PE(x, y, z) di Fourier sulle coordinate mondo unproiettate dalla depth
-#   v3_VE: direzione di vista per-pixel GREZZA (3 canali, raggio unitario
-#          camera->pixel in coordinate mondo), niente sin/cos.
+# Ispirazione: gaussian_renderer/__init__.py valuta le SH lungo
+# dir_pp = (xyz_gaussiana - camera_center) normalizzato, cioe' la direzione di
+# vista PER-GAUSSIANA. Qui serve la versione PER-PIXEL: il raggio
+# camera->pixel, che dipende solo da intrinseci (FoV) e rotazione della
+# camera — NON dalla depth, perche' una direzione non trasla.
 #
-# Razionale: la dipendenza dal punto di vista (speculari, esposizione per-foto,
-# errore 3DGS view-dependent) e' a bassa frequenza angolare -> il raggio grezzo
-# basta e generalizza liscio tra viste; le frequenze alte di un PE sulla
-# direzione permetterebbero di memorizzare le singole viste di training.
-# Non serve la depth: la direzione del raggio non dipende da z.
+# Razionale del raggio grezzo (niente sin/cos): la dipendenza dal punto di
+# vista (speculari, esposizione per-foto, errore 3DGS view-dependent) e' a
+# bassa frequenza angolare -> 3 canali lisci bastano e generalizzano tra
+# viste; frequenze alte sulla direzione permetterebbero di memorizzare le
+# singole viste di training. E' lo stesso motivo per cui le SH usano gradi
+# bassi.
+#
+# Matematica verificata (scratchpad/verify_view_dirs.py su lego):
+# raggio centrale == asse ottico (dot 1.000000), angolo d'angolo == diagonale
+# FoV (24.30 deg), raggi orientati verso il baricentro della scena.
 #
 # Contratto esterno invariato: forward(x_lr) -> dict con chiave "image".
-# view_dirs e' OPZIONALE: senza, il ramo e' azzerato e il modello degrada a un
-# v2 senza PE (stesso fallback di v3, utile per A/B).
+# view_dirs e' OPZIONALE: senza, il ramo e' azzerato e il modello degrada a
+# un v2 senza PE (fallback A/B, come v3).
 # ============================================================================
 
 
@@ -38,8 +49,8 @@ class ResBlock(nn.Module):
 class GaussianImplicitUpscaler(nn.Module):
     def __init__(self, out_channels=3, hidden_dim=64, upscale_factor=2, final_size=(1080, 1920),
                  scene_extent=None, scene_center=None):
-        # scene_extent / scene_center accettati solo per compatibilita' di firma
-        # con la costruzione in train.py: qui non servono (niente unproiezione).
+        # scene_extent / scene_center accettati solo per compatibilita' di
+        # firma con la costruzione in train.py: senza unproiezione non servono.
         super().__init__()
         self.final_size = final_size
         self.upscale_factor = upscale_factor
@@ -66,23 +77,24 @@ class GaussianImplicitUpscaler(nn.Module):
     @staticmethod
     @torch.no_grad()
     def compute_view_dirs(camera, H, W, device="cuda"):
-        """Mappa per-pixel dei raggi di vista in coordinate MONDO, (1,3,H,W), unitari.
+        """Raggi di vista per-pixel in coordinate MONDO, (1,3,H,W), unitari.
 
-        Stesse convenzioni dell'unproject di v3: pixel -> NDC (+0.5 = centro pixel),
-        NDC -> raggio camera space via tanfov (x destra, y giu', z avanti), poi
-        rotazione camera -> mondo. Solo rotazione: una direzione non trasla, quindi
-        la componente omogenea e' 0 e non serve la depth.
+        Pixel -> NDC (+0.5 = centro pixel), NDC -> raggio camera space via
+        tanfov (convenzione 3DGS/COLMAP: x destra, y giu', z avanti), poi
+        rotazione camera -> mondo. Solo il blocco 3x3: le direzioni non
+        traslano (componente omogenea 0), quindi niente depth.
         """
         ys = (torch.arange(H, device=device, dtype=torch.float32) + 0.5) / H * 2.0 - 1.0
         xs = (torch.arange(W, device=device, dtype=torch.float32) + 0.5) / W * 2.0 - 1.0
         gy, gx = torch.meshgrid(ys, xs, indexing='ij')
 
-        tanfovx = torch.tan(torch.tensor(camera.FoVx * 0.5, device=device))
-        tanfovy = torch.tan(torch.tensor(camera.FoVy * 0.5, device=device))
+        tanfovx = math.tan(camera.FoVx * 0.5)
+        tanfovy = math.tan(camera.FoVy * 0.5)
         d_cam = torch.stack([gx * tanfovx, gy * tanfovy, torch.ones_like(gx)], dim=0)  # (3,H,W)
 
-        # world_view_transform e' W2V trasposta (convenzione a vettore riga di 3DGS):
-        # si inverte e si prende il blocco 3x3 di rotazione.
+        # world_view_transform e' W2V TRASPOSTA (convenzione a vettore riga di
+        # 3DGS: p_view = p_world @ W): si inverte e si moltiplica dallo stesso
+        # lato, prendendo solo la rotazione.
         inv_wv = torch.inverse(camera.world_view_transform).to(device)
         d_world = torch.einsum('chw,cd->dhw', d_cam, inv_wv[:3, :3])
 
@@ -109,7 +121,7 @@ class GaussianImplicitUpscaler(nn.Module):
         x = torch.linspace(-1, 1, W_lr, device=device)
         grid_lr = torch.stack(torch.meshgrid(y, x, indexing='ij'), dim=0).unsqueeze(0).repeat(B, 1, 1, 1)
 
-        # 3b. View encoding: raggi grezzi (la differenza chiave rispetto a v3)
+        # 3b. View encoding: raggi grezzi (la differenza chiave rispetto a v2/v3)
         if view_dirs is not None:
             if view_dirs.dim() == 3:
                 view_dirs = view_dirs.unsqueeze(0)
@@ -120,7 +132,7 @@ class GaussianImplicitUpscaler(nn.Module):
                 view_dirs = view_dirs / view_dirs.norm(dim=1, keepdim=True).clamp(min=1e-8)
             view_dirs = view_dirs.expand(B, -1, -1, -1)
         else:
-            # Fallback: nessuna camera disponibile -> ramo azzerato (= v2 senza PE)
+            # Fallback: nessuna camera -> ramo azzerato (= v2 senza PE)
             view_dirs = torch.zeros(B, 3, H_lr, W_lr, device=device)
 
         # 4. Processamento a bassa risoluzione

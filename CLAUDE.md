@@ -26,20 +26,45 @@ A 7k iterazioni, immagini fino a 800x800, su più dataset:
 La tabella giusta per la tesi è *3DGS full-res (costo X) vs 3DGS low-res + CNN (costo ~X/4)*,
 e la figura giusta è una **curva qualità-vs-wall-clock**, non un PSNR a iterazioni uguali.
 
+### Densify guidata dalla CNN — RICETTA FUNZIONANTE (2026-07-23)
+
+Il filone più maturo. Meccanica attuale (tutta in `compute_densify_verdict`, train.py):
+
+- **Accumulo multi-vista** del residuo CNN per-gaussiana (`residual_accum`/`denom_cnn` in
+  `gaussian_model.py` + `add_densification_cnn_stats`), simmetrico al gradiente 3DGS: media
+  sulla finestra di 100 iterazioni, azzerato a ogni postfix. Fix del bias single-view.
+- **Il residuo giusto è il DEFICIT DI CONTRASTO** (`contrast_deficit_map`:
+  `relu(σ_gt−σ_render)/(σ_gt+0.01)`, finestra gaussiana 11x11). La discriminante non è la
+  frequenza ma il **contrasto**: l'albero contro il cielo si densifica da solo, quello
+  verde-su-verde ha errore L1 basso a *tutte* le frequenze e serve la normalizzazione per varianza.
+- **Fusione = gradiente necessario + confermatori in OR**:
+  `vote_grad & (vote_res | vote_foot)`, dove `vote_foot` è il footprint screen-space
+  (`max_radii2D`, già finestrato). I confermatori sono sogliati al quantile `1-frac`
+  (frac = selettività del criterio 3DGS) → budget vanilla.
+
+**Risultato** (scena difficile ~21 dB): PSNR 21.62 / SSIM 0.695 / LPIPS 0.313 con **703k
+gaussiane** vs ~21.4 / 2M del densify vanilla in pipeline — metriche pari o meglio con 1/3
+delle gaussiane. (Ottenuto col 2-su-3 puro; da riconfermare con la versione ancorata.)
+
+**Segnali/fusioni FALLITI (non riprovare):** L1 (cieco a basso contrasto), HF-FFT (= L1:
+l'errore post-CNN è già tutto alta frequenza), 1−SSIM (i bordi disallineati fanno SSIM ≈ −1 e
+rubano il budget), AND-hard (veto → affama), blending a ranghi α·rank+... (terribile),
+2-su-3 puro (esplode a ×4: la coppia deficit+footprint è tutta relativa e si autoconferma;
+a LR le gaussiane grandi sono *corrette*, il footprint da solo non è un sintomo).
+
 ### Prossimi passi, in ordine
 
-1. **Confronto iso-tempo.** Misura, non modellistica; può ribaltare la conclusione da solo.
-   Trappola: non si killa il vanilla a T secondi — gli scheduler 3DGS sono ancorati alle
-   iterazioni (`position_lr_max_steps`, `densify_until_iter`, `opacity_reset_interval`), un run
-   troncato è un run rotto. Vanno lanciati due run *completi* di lunghezza diversa, con gli
-   scheduler compressi in proporzione.
-2. **Ginocchio della soglia di densificazione** (sotto). Tarare su UNA scena, verificare sulle
-   altre — non scegliere il valore guardando le metriche che poi si riportano.
-3. **Dare alla CNN i segnali di incertezza del rasterizzatore** (alpha accumulato, densità di
+1. **Riconferma del voto ancorato** a ×2 e ×4 (il 21.62/703k era col 2-su-3) + verifica su
+   seconda scena (lego) che non regali qualità dove il vanilla va già bene.
+2. **Confronto iso-tempo.** Misura, non modellistica; può ribaltare la conclusione da solo.
+   Trappola: scheduler ancorati alle iterazioni → due run *completi* di lunghezza diversa con
+   scheduler compressi, mai un run troncato.
+3. **Diagnostico affine** sulla scena difficile (PSNR ~21 inchiodato mentre SSIM/LPIPS si
+   muovono): fit affine per-canale render→GT prima delle metriche, due numeri stampati.
+4. **Dare alla CNN i segnali di incertezza del rasterizzatore** (alpha accumulato, densità di
    Gaussiane per pixel, depth): l'errore 3DGS non è nell'immagine LR, ma il rasterizzatore lo sa.
-4. **Togliere il `detach` sul render** (`train.py:253`) con peso piccolo e warmup, così le
-   Gaussiane vengono ottimizzate anche per essere *facili da ricostruire*. È l'unica che può
-   anche peggiorare le cose.
+5. **Togliere il `detach` sul render** con peso piccolo e warmup. È l'unica che può anche
+   peggiorare le cose.
 
 ### Risultati acquisiti (non rifare)
 
@@ -62,6 +87,11 @@ e la figura giusta è una **curva qualità-vs-wall-clock**, non un PSNR a iteraz
   `pixel_output / scale²`, più ~5.5 ms fissi di overhead (lanci di kernel, Adam, Python del
   `forward`). Conseguenza: **×4 costa 4 volte meno di ×2** a parità di uscita, ed è anche la
   direzione giusta per la tesi.
+- **Niente opacity reset nei run CNN/LR.** Il reset (opacità→0.01, prune <0.005 ogni 100 iter)
+  è un test di sopravvivenza tarato sul full-res: a LR il gradiente di opacità è ~scale² più
+  debole (meno pixel per gaussiana) e molte gaussiane sono sub-pixel (gradiente ~0, non possono
+  recuperare) → estinzione di massa. Caveat: disabilitarlo alzando `opacity_reset_interval`
+  spegne silenziosamente anche `size_threshold` (prune degli splat >20px, train.py ~406).
 - **RULED OUT:** `LearnableDownsampler` (nessun guadagno nella pipeline vera — le Gaussiane
   stanno in mezzo e cancellano il segnale codificato); multi-frame / sub-pixel shifting (render
   band-limited, nessuna informazione nuova); gradient-aware CUDA upscaling (arXiv 2503.14171,
@@ -89,15 +119,18 @@ Il file di lavoro. Punti chiave:
 - `ITERATION_SWAP`: curriculum a due fasi — prima la CNN si allena su `downscale(gt_image)`
   (dominio pulito), poi passa al render 3DGS vero via `upscale_function`. Serve contro il domain
   gap.
-- Loss CNN: `0.75·L1 + 0.25·get_spatial_high_freq_loss_pct(..., 20%)` (maschera passa-alto
-  circolare in FFT, antitrasformata, MSE sul residuo).
+- Loss CNN: attualmente **pura L1** (`lambda_loss=1`, ~riga 294); `loss_spatial` viene comunque
+  calcolata e moltiplicata per zero (4 FFT full-res buttate a iterazione — spreco noto).
+- Path densify CNN: `residual_map = contrast_deficit_map(...)` (~270, sotto `no_grad`) →
+  `compute_gaussian_residual` proietta per-gaussiana → `add_densification_cnn_stats` accumula
+  ogni iterazione (~400) → `compute_densify_verdict` fonde i tre voti alla densify. In
+  `gaussian_model.py`: maschera singola sul verdetto (colonna 3), AND commentato accanto.
 - `evaluate_dataset` valuta sulle test cam col path CNN; `evaluate_dataset_on_gt` è l'oracolo.
-- Micro-sprechi noti e non corretti: la maschera FFT viene ricostruita a ogni chiamata (è
-  cacheabile: dipende solo da H, W, percentuale); `ema_psnr_for_log_cnn` costruisce il grafo
-  invece di stare sotto `no_grad`; manca `separate_sh` nella render call di `evaluate_dataset`.
+- Micro-sprechi noti e non corretti: `ema_psnr_for_log_cnn` costruisce il grafo invece di stare
+  sotto `no_grad`; manca `separate_sh` nella render call di `evaluate_dataset`;
+  `bicubic_upscale_with_gt` (~244) gira anche in vanilla con risultato inutilizzato.
 - Artefatti legacy da ignorare: wiring del `LearnableDownsampler`, `patch_size`/`patch_offset`
-  (attualmente `patch=1.0`, quindi inerti), `bicubic_upscale_with_gt` calcolato e poi sovrascritto
-  a riga ~243, `EDSR_upscale`, `tangent_upscale*`, `compute_gaussian_residual`.
+  (attualmente `patch=1.0`, quindi inerti), `EDSR_upscale`, `tangent_upscale*`.
 
 ## `cnn_models/`
 
