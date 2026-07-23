@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from torchvision import transforms
 from PIL import Image
 from cnn_models import cnn_model_v2 as cnn_model
+from cnn_models import mlp_model_v1 as mlp_model
 from skimage.metrics import structural_similarity as ssim_fn
 import lpips    
 from argparse import ArgumentParser, Namespace
@@ -253,7 +254,8 @@ def run_inference(image_path, output_dir, iterations=500, scale=4, device="cuda"
     lr_input = downsample(hr_target, scale).to(device)
     final_size = (hr_target.shape[-2], hr_target.shape[-1])
 
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, final_size=final_size, upscale_factor=scale).to(device)
+    model = mlp_model.GaussianImplicitUpscaler(hidden_dim=256, final_size=final_size, upscale_factor=scale).to(device)
+    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, final_size=final_size, upscale_factor=scale).to(device)
     #model = cnn_model.EndToEndCNNUpscaler(hidden_dim=64, final_size=final_size).to(device)
     optimizer = optim.Adam(model.parameters(), lr=0.001)
 
@@ -326,6 +328,6 @@ if __name__ == "__main__":
     run_inference(
         image_path="autoencoder/test_images/bici_1237.JPG", 
         output_dir="output_saved", 
-        iterations=4000,
+        iterations=10000,
         scale=4
     )

@@ -13,7 +13,7 @@ import os
 import torch
 import torch.nn as nn
 from random import randint
-from utils.loss_utils import l1_loss, ssim
+from utils.loss_utils import l1_loss, ssim, create_window
 from gaussian_renderer import render, network_gui
 import sys
 from scene import Scene, GaussianModel
@@ -32,6 +32,7 @@ import random
 import math
 import numpy as np
 from cnn_models import cnn_model_v3 as cnn_model
+from cnn_models import mlp_model_v1 as mlp_model
 from cnn_models.learnable_downsampler import LearnableDownsampler
 from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
@@ -103,13 +104,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     
     model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
                 final_size=original_size, scene_extent=scene.cameras_extent).cuda()
-    ITERATION_SWAP = 6000
+    ITERATION_SWAP = 000
     #downsampler = LearnableDownsampler(scale=scale_factor, hidden=32, n_blocks=2).cuda()
     #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
     optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-3)
     #optimizer_downsampler = torch.optim.Adam(downsampler.parameters(), lr=1e-4)
-    residual_threshold = 0.8 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
-    depth_balance = 0.8 # 1 non contntiamo depth, 0 contiamo solo depth 
+    residual_threshold = 0 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
+    depth_balance = 1 # 1 non contntiamo depth, 0 contiamo solo depth
     print(f"[PARAMETRI]\n|scale_factor={scale_factor}\n|residual_threshold={residual_threshold}\n|depth_balance={depth_balance}\n|patch_size={patch_size}")
     #torch.autograd.set_detect_anomaly(True)
 
@@ -253,8 +254,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
                 upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
                 image_su = upscale_result["image"]
-                depth_map = upscale_result["depth_map"]
-                residual_map = upscale_result["residual_map"]
             
             #if iteration % 1000 == 0:
             #    save_image(residual_map, "_res")
@@ -268,6 +267,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         
             # 1. Calcolo MSE pesato spazialmente
             loss_sr = F.l1_loss(image_su, gt_image)
+            # residuo per la densify: deficit di contrasto locale — alto solo dove la GT
+            # ha texture e il render no; i bordi netti disallineati (che la 1-SSIM premiava
+            # troppo) non generano domanda. detach + no_grad: solo per la densify, niente grafo.
+            with torch.no_grad():
+                residual_map = contrast_deficit_map(image_su.detach(), gt_image)   # [1,H,W]
         
             #image_su_batched = image_su.unsqueeze(0)
             #gt_image_batched = gt_image.unsqueeze(0)
@@ -361,7 +365,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # si rompe per via del pezzo in più di tangent
             #training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
             if (iteration in saving_iterations):
-                
+            #if iteration == 10000:
+
                 gt_image = viewpoint_cam.original_image.cuda()
                 save_image(gt_image, "_gt")
                 
@@ -379,7 +384,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
                 #evaluate_dataset_on_gt(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
                 generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
-                #evaluate_single_camera(sr_image, gt_image)
+                #evaluate_single_camera(sr_image, gt_image) # TODO_CAMERA
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 #if USE_CUSTOM_MODEL:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
@@ -391,16 +396,64 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+                if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
+                    # accumulo multi-vista del residuo CNN, simmetrico ad add_densification_stats
+                    gr = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance)
+                    gaussians.add_densification_cnn_stats(gr[:, 3], visibility_filter)
                 reset_opacity = iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter)
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians_residual = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance) if False else None
-                    
+                    if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
+                        # === VOTO DI MAGGIORANZA 2-su-3: gradiente 3DGS, deficit di contrasto, footprint ===
+                        # media multi-vista del residuo CNN accumulato (analogo di xyz_gradient_accum/denom)
+                        res = torch.nan_to_num(gaussians.residual_accum / gaussians.denom_cnn).view(-1)
+
+                        # gradiente 3DGS accumulato (stesso che densify_and_prune ricalcola dentro)
+                        g = torch.nan_to_num((gaussians.xyz_gradient_accum / gaussians.denom).norm(dim=-1))
+
+                        # selettivita' di riferimento: la frazione che il criterio 3DGS avrebbe preso.
+                        # Ogni votante viene sogliato al proprio quantile (1-frac) -> stessa severita'.
+                        frac = (g >= opt.densify_grad_threshold).float().mean().clamp(min=1e-6, max=1.0)
+                        q = (1.0 - frac).clamp(0.0, 1.0).item()
+
+                        # voto 1: gradiente 3DGS (errore fotometrico LR)
+                        vote_grad = g >= opt.densify_grad_threshold
+
+                        # voto 2: deficit di contrasto accumulato (texture GT persa dal render+CNN);
+                        # candidate solo le viste almeno una volta nella finestra
+                        seen = gaussians.denom_cnn.view(-1) > 0
+                        res_seen = res[seen]
+                        vote_res = seen & (res >= torch.quantile(res_seen, q)) if res_seen.numel() > 0 else torch.zeros_like(seen)
+
+                        # voto 3: footprint screen-space (max_radii2D: gia' accumulato per finestra,
+                        # azzerato a ogni postfix) — splat giganti = zona trascurata, cieco al contrasto
+                        f = gaussians.max_radii2D.float().view(-1)
+                        on_screen = f > 0
+                        f_seen = f[on_screen]
+                        vote_foot = on_screen & (f >= torch.quantile(f_seen, q)) if f_seen.numel() > 0 else torch.zeros_like(on_screen)
+
+                        votes = vote_grad.int() + vote_res.int() + vote_foot.int()
+                        selected = votes >= 2
+
+                        # codifica del verdetto nella colonna 3: sopra soglia se maggioranza, 0 altrimenti
+                        gaussians_residual = torch.zeros((g.shape[0], 4), device=g.device)
+                        gaussians_residual[:, 3] = torch.where(selected, opt.densify_grad_threshold * 2.0, 0.0)
+                        #print(f"[DENSIFY] frac {frac:.4f}  grad {int(vote_grad.sum())}  res {int(vote_res.sum())}  foot {int(vote_foot.sum())}  sel {int(selected.sum())}")
+                    else:
+                        gaussians_residual = None
+
                     extent = scene.cameras_extent
                     if USE_CUSTOM_MODEL:
                         extent = scene.cameras_extent / patch_size[0]
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold, radii, gaussians_residual, residual_threshold, False)
+                    
+                    if iteration <= ITERATION_SWAP:
+                        gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
+                                                    radii, gaussians_residual, residual_threshold, False)
+                    else:
+                        # AND: gradiente 3DGS accumulato & residuo CNN accumulato (rimappato)
+                        gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
+                                                    radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
 
                 if reset_opacity:
                     gaussians.reset_opacity()
@@ -1086,7 +1139,7 @@ def depth_weighted_frequency_loss(img_pred, img_gt, depth_map, alpha=2.0):
     
     return F.l1_loss(amp_pred, amp_gt)
 
-def get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=50, save_img=False):
+def get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=50, save_img=False, return_map=False):
     if image_su.dim() == 3:
         image_su = image_su.unsqueeze(0)
         gt_image = gt_image.unsqueeze(0)
@@ -1126,8 +1179,33 @@ def get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=50, save_img=F
         save_image(high_freq_img_su, "_space_su")
     
     # 7. Calcolo della loss
+    if return_map:
+        # mappa per-pixel del residuo ad alta frequenza, [1,H,W] come la residual_map L1
+        return (high_freq_img_su - high_freq_img_gt).abs().mean(dim=1).squeeze(0).unsqueeze(0)
     #return F.l1_loss(high_freq_img_su, high_freq_img_gt)
     return F.mse_loss(high_freq_img_su, high_freq_img_gt)
+
+def contrast_deficit_map(image_su, gt_image, window_size=11, eps=0.01):
+    """Deficit di contrasto locale: alto dove la GT ha texture e il render no.
+
+    deficit = clamp(sigma_gt - sigma_su, min=0) / (sigma_gt + eps)
+    - blob piatto su texture GT -> ~1 (massima priorita' di densify)
+    - bordo netto disallineato (sigma simili) -> ~0 (non ruba budget)
+    - GT liscia -> ~0; render piu' contrastato della GT -> 0 (clamp)
+    eps smorza le zone quasi-lisce: contrasti GT sotto ~eps non generano domanda.
+    """
+    if image_su.dim() == 3:
+        image_su = image_su.unsqueeze(0)
+        gt_image = gt_image.unsqueeze(0)
+    channel = image_su.size(1)
+    window = create_window(window_size, channel).to(device=image_su.device, dtype=image_su.dtype)
+    pad = window_size // 2
+    mu1 = F.conv2d(image_su, window, padding=pad, groups=channel)
+    mu2 = F.conv2d(gt_image, window, padding=pad, groups=channel)
+    sigma_su = (F.conv2d(image_su * image_su, window, padding=pad, groups=channel) - mu1 * mu1).clamp(min=0).sqrt()
+    sigma_gt = (F.conv2d(gt_image * gt_image, window, padding=pad, groups=channel) - mu2 * mu2).clamp(min=0).sqrt()
+    deficit = (sigma_gt - sigma_su).clamp(min=0) / (sigma_gt + eps)
+    return deficit.mean(1)  # [1,H,W]
 
 ### VISUALIZATION ###
 def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=1.0, radius=1.0, height=0.0, fps=30, show_residuals=False, show_depth_map=False):    
@@ -1785,8 +1863,8 @@ if __name__ == "__main__":
     parser.add_argument('--port', type=int, default=6009)
     parser.add_argument('--debug_from', type=int, default=-1)
     parser.add_argument('--detect_anomaly', action='store_true', default=False)
-    parser.add_argument("--test_iterations", nargs="+", type=int, default=[7_000, 30_000])
-    parser.add_argument("--save_iterations", nargs="+", type=int, default=[7_000, 30_000])
+    parser.add_argument("--test_iterations", nargs="+", type=int, default=[7_000, 15_000, 30_000])
+    parser.add_argument("--save_iterations", nargs="+", type=int, default=[7_000, 15_000, 30_000])
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument('--disable_viewer', action='store_true', default=False)
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])

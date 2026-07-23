@@ -62,6 +62,8 @@ class GaussianModel:
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
+        self.residual_accum = torch.empty(0) # accumulatore residuo CNN, analogo a xyz_gradient_accum
+        self.denom_cnn = torch.empty(0)
         self.optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
@@ -185,6 +187,8 @@ class GaussianModel:
         self.percent_dense = training_args.percent_dense
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.residual_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.denom_cnn = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
 
         l = [
             {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
@@ -368,6 +372,8 @@ class GaussianModel:
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
 
         self.denom = self.denom[valid_points_mask]
+        self.residual_accum = self.residual_accum[valid_points_mask]
+        self.denom_cnn = self.denom_cnn[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
         self.tmp_radii = self.tmp_radii[valid_points_mask]
 
@@ -415,6 +421,8 @@ class GaussianModel:
         self.tmp_radii = torch.cat((self.tmp_radii, new_tmp_radii))
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.residual_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.denom_cnn = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL, N=2):
@@ -422,13 +430,20 @@ class GaussianModel:
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
         padded_grad[:grads.shape[0]] = grads.squeeze()
-        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
         if USE_CUSTOM_MODEL:
-            # residuo della cnn
-            residuals_norm = gaussians_residual[:, 3]
-            rand_vals = torch.rand_like(residuals_norm)
-            prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals 
-            selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
+            # colonna 3 = verdetto del voto di maggioranza 2-su-3 (grad, deficit, footprint),
+            # calcolato in train.py. Niente AND qui: il gradiente ha gia' votato.
+            selected_pts_mask = gaussians_residual[:, 3] >= grad_threshold
+            #selected_pts_mask = (padded_grad >= grad_threshold) & (gaussians_residual[:, 3] >= grad_threshold)
+        else:
+            selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
+        # per selezionare in maniera probabilistica rispetto al gradiente
+        #if USE_CUSTOM_MODEL:
+        #    # residuo della cnn
+        #    residuals_norm = gaussians_residual[:, 3]
+        #    rand_vals = torch.rand_like(residuals_norm)
+        #    prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals 
+        #    selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
             
         selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
 
@@ -452,13 +467,20 @@ class GaussianModel:
 
     def densify_and_clone(self, grads, grad_threshold, scene_extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL):
         # Extract points that satisfy the gradient condition
-        selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         if USE_CUSTOM_MODEL:
-            # residuo della cnn
-            residuals_norm = gaussians_residual[:, 3]
-            rand_vals = torch.rand_like(residuals_norm)
-            prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals
-            selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
+            # colonna 3 = verdetto del voto di maggioranza 2-su-3 (grad, deficit, footprint),
+            # calcolato in train.py. Niente AND qui: il gradiente ha gia' votato.
+            selected_pts_mask = gaussians_residual[:, 3] >= grad_threshold
+            #selected_pts_mask = (torch.norm(grads, dim=-1) >= grad_threshold) & (gaussians_residual[:, 3] >= grad_threshold)
+        else:
+            selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
+        # per selezionare in maniera probabilistica rispetto al gradiente
+        #if USE_CUSTOM_MODEL: 
+        #    # residuo della cnn
+        #    residuals_norm = gaussians_residual[:, 3]
+        #    rand_vals = torch.rand_like(residuals_norm)
+        #    prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals
+        #    selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
 
         selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
     
@@ -515,3 +537,10 @@ class GaussianModel:
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
+
+    def add_densification_cnn_stats(self, residual_per_gaussian, update_filter):
+        # accumula il residuo CNN per-gaussiana (stessa logica di add_densification_stats):
+        # media multi-vista al momento della densify = residual_accum / denom_cnn
+        mask = update_filter.view(-1)
+        self.residual_accum[mask] += residual_per_gaussian.view(-1)[mask].view(-1, 1)
+        self.denom_cnn[mask] += 1
