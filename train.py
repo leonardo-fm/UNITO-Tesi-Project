@@ -32,7 +32,7 @@ import random
 import math
 import numpy as np
 from cnn_models import cnn_model_v3 as cnn_model
-from cnn_models import mlp_model_v1 as mlp_model
+from cnn_models import LIIF_model_v1_NO_unfolding as liif_model
 from cnn_models.learnable_downsampler import LearnableDownsampler
 from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
@@ -88,11 +88,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     viewpoint_indices = list(range(len(viewpoint_stack)))
     ema_loss_for_log = 0.0
     ema_loss_for_log_cnn = 0.0
-    ema_Ll1depth_for_log = 0.0 
+    ema_Ll1depth_for_log = 0.0
+    ema_psnr_for_log_cnn = 0.0
 
     ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
@@ -102,7 +103,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
+    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
+    #            final_size=original_size, scene_extent=scene.cameras_extent).cuda()
+    model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
                 final_size=original_size, scene_extent=scene.cameras_extent).cuda()
     ITERATION_SWAP = 000
     #downsampler = LearnableDownsampler(scale=scale_factor, hidden=32, n_blocks=2).cuda()
@@ -881,6 +884,7 @@ def cnn_upscale(render_pkg, model, camera=None):
     #result_cnn = model_forward(model, image)
     #result_cnn = model_forward(model, image, camera)
     result_cnn = model(image)
+    #result_cnn = model(image, invdepth=render_pkg["depth"], camera=camera)
     image = result_cnn["image"].squeeze(0)
     residual_map = result_cnn["residual_map"].squeeze(0)
 
