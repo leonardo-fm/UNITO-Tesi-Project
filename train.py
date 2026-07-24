@@ -91,8 +91,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_Ll1depth_for_log = 0.0 
 
     ################## COSE MIE ###################
-    USE_CUSTOM_MODEL = False # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
-    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
+    USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
+    scale_factor = 4 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
@@ -250,6 +250,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration <= ITERATION_SWAP:
                 lr_input = downscale(gt_image, image.shape[-2:]).unsqueeze(0)
                 image_su = model(lr_input)["image"].squeeze(0)
+                #image_su = model_forward(model, lr_input)["image"].squeeze(0)
+                #image_su = model_forward(model, lr_input, viewpoint_cam)["image"].squeeze(0)
             else:
                 render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
                 upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
@@ -332,7 +334,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         "L_C": f"{ema_loss_for_log_cnn:.3f}",
                         #"Depth Loss": f"{ema_Ll1depth_for_log:.7f}",
                         "PSNR": f"{ema_psnr_for_log:.2f}",
-                        #"PSNR_C": f"{ema_psnr_for_log_cnn:.2f}",
+                        "PSNR_C": f"{ema_psnr_for_log_cnn:.2f}",
                         "NG": f"{gaussians.get_xyz.shape[0]}"
                     }
                 else:
@@ -392,7 +394,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             # Densification
             if iteration < opt.densify_until_iter:                    
-
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
@@ -847,6 +848,25 @@ def build_gradient_map(render_pkg, gaussians, camera):
 
     return grad_map
 
+# View encoding (v3_VE): i raggi per-pixel di una camera sono costanti, quindi
+# si calcolano una volta sola e si riusano. Chiave: (uid camera, H, W).
+_view_dirs_cache = {}
+
+def model_forward(model, x_lr, camera=None):
+    """Forward del modello CNN, con view encoding se il modello lo supporta.
+
+    Con cnn_model_v3_VE e una camera disponibile passa i raggi per-pixel
+    (camera->pixel, coordinate mondo) come `view_dirs`; con gli altri modelli
+    (o senza camera) e' il forward liscio: nessun cambiamento di comportamento.
+    """
+    if camera is not None and hasattr(model, "compute_view_dirs"):
+        H, W = x_lr.shape[-2:]
+        key = (camera.uid, H, W)
+        if key not in _view_dirs_cache:
+            _view_dirs_cache[key] = model.compute_view_dirs(camera, H, W, device=x_lr.device)
+        return model(x_lr, view_dirs=_view_dirs_cache[key])
+    return model(x_lr)
+
 def cnn_upscale(render_pkg, model, camera=None):
     image = render_pkg["render"].unsqueeze(0)
     #depth = render_pkg["depth"].unsqueeze(0)
@@ -858,6 +878,8 @@ def cnn_upscale(render_pkg, model, camera=None):
     # color_grad = compute_color_gradient(image)
     #image = torch.cat([image, depth], dim=1)
     
+    #result_cnn = model_forward(model, image)
+    #result_cnn = model_forward(model, image, camera)
     result_cnn = model(image)
     image = result_cnn["image"].squeeze(0)
     residual_map = result_cnn["residual_map"].squeeze(0)
@@ -1827,6 +1849,7 @@ def evaluate_dataset_on_gt(scene, render_func, pipe, background, model, USE_CUST
             W_lr = cam.image_width // scale_factor
             lr_input = downscale(gt_image, (H_lr, W_lr)).unsqueeze(0)
             image = model(lr_input)["image"].squeeze(0)
+            #image = model_forward(model, lr_input, cam)["image"].squeeze(0)
         else:
             # separate_sh come in training, per usare lo stesso percorso del rasterizzatore
             image = render_func(cam, scene.gaussians, pipe, background, USE_CUSTOM_MODEL,
