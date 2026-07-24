@@ -97,16 +97,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
-    patch_start = 1
-    patch_end = 0.25
-    patch = 1.0
+    #patch_start = 1
+    #patch_end = 0.25
+    patch = 1 if USE_CUSTOM_MODEL else 1.0
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
-    #            final_size=original_size, scene_extent=scene.cameras_extent).cuda()
-    model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
+    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
                 final_size=original_size, scene_extent=scene.cameras_extent).cuda()
+    #model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
+    #            final_size=original_size, scene_extent=scene.cameras_extent).cuda()
     ITERATION_SWAP = 000
     #downsampler = LearnableDownsampler(scale=scale_factor, hidden=32, n_blocks=2).cuda()
     #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
@@ -186,7 +186,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                 separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor, patch_size=patch_size, patch_offset=patch_offset)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
         
-        gt_image = viewpoint_cam.original_image.cuda()
+        gt_full = viewpoint_cam.original_image.cuda()
+        gt_image = crop_gt_image(gt_full, gt_full, patch_size, patch_offset)
 
         #upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
         #image_su = upscale_result["image"]
@@ -195,9 +196,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
             if USE_CUSTOM_MODEL:
                 alpha_mask = downscale(alpha_mask, image.shape[-2:])
-                image = image * alpha_mask
-                #alpha_mask = crop_alpha_mask(alpha_mask, image, patch_size, patch_offset)
                 #image = image * alpha_mask
+                alpha_mask = crop_alpha_mask(alpha_mask, image, patch_size, patch_offset)
+                image = image * alpha_mask
                 #image = upscale_bicubical(image, original_size, ignore=True)
             else:
                 image = image * alpha_mask
@@ -399,7 +400,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration < opt.densify_until_iter:                    
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
-                gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+                gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter, patch_size)
                 if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
                     # accumulo multi-vista del residuo CNN, simmetrico ad add_densification_stats
                     gr = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance)

@@ -534,8 +534,14 @@ class GaussianModel:
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
         self.prune_points(prune_mask)
 
-    def add_densification_stats(self, viewspace_point_tensor, update_filter):
-        self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
+    def add_densification_stats(self, viewspace_point_tensor, update_filter, patch_size=(1.0, 1.0)):
+        # per gestire patch
+        su, sv = patch_size
+        grad2d = viewspace_point_tensor.grad[update_filter, :2]
+        scale = torch.tensor([su, sv], device=grad2d.device, dtype=grad2d.dtype)
+        self.xyz_gradient_accum[update_filter] += torch.norm(grad2d * scale, dim=-1, keepdim=True)
+        
+        #self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
 
     def add_densification_cnn_stats(self, residual_per_gaussian, update_filter):
