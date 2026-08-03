@@ -32,7 +32,7 @@ import random
 import math
 import numpy as np
 from cnn_models import cnn_model_v3 as cnn_model
-from cnn_models import LIIF_model_v1_NO_unfolding as liif_model
+from cnn_models import LIIF_model_v1_LE as liif_model
 from cnn_models.learnable_downsampler import LearnableDownsampler
 from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
@@ -97,17 +97,23 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
-    #patch_start = 1
-    #patch_end = 0.25
+    patch_start = 0.75
+    patch_end = 1
+    PATCH_ITERATIONS = 15000
     patch = 1 if USE_CUSTOM_MODEL else 1.0
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
-                final_size=original_size, scene_extent=scene.cameras_extent).cuda()
-    #model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
+    #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
     #            final_size=original_size, scene_extent=scene.cameras_extent).cuda()
-    ITERATION_SWAP = 000
+    model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, mlp_depth=1, mlp_hidden=64, 
+                upscale_factor=scale_factor, final_size=original_size, 
+                scene_extent=scene.cameras_extent).cuda()
+    #ITERATION_SWAP = 000
+    RESOLUTION_RANGE=[scale_factor, scale_factor*2]
+    RESOLUTION_MIN, RESOLUTION_MAX = min(RESOLUTION_RANGE), max(RESOLUTION_RANGE)
+    RESOLUTION_VARIABLE = USE_CUSTOM_MODEL and RESOLUTION_MIN != RESOLUTION_MAX
+    RESOLUTION_START = 15000
     #downsampler = LearnableDownsampler(scale=scale_factor, hidden=32, n_blocks=2).cuda()
     #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
     optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-3)
@@ -172,18 +178,28 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         bg = torch.rand((3), device="cuda") if opt.random_background else background
         
         if USE_CUSTOM_MODEL:
-            #iterations_norm = iteration / 7000
+            #iterations_norm = iteration / PATCH_ITERATIONS
             #patch_size_single = patch_end * iterations_norm + patch_start * (1 - iterations_norm)
             #patch_size_single = math.floor(patch_size_single * 10) / 10
             #current_ps = patch_size
             #patch_size = (patch_size_single, patch_size_single)
+            
+            if iteration < PATCH_ITERATIONS:
+                patch_size = (patch_start, patch_start)
+            else:
+                patch_size = (patch_end, patch_end)
             #if current_ps != patch_size:
             #    print(patch_size)
             patch_offset = calculate_offsets_range_from_norm((random.random(), random.random()), patch_size)
 
+        # Scala di rasterizzazione dell'iterazione
+        current_scale_factor = scale_factor
+        if RESOLUTION_VARIABLE and iteration > RESOLUTION_START:
+            current_scale_factor = random.uniform(RESOLUTION_MIN, RESOLUTION_MAX)
+
         #### 3DGS ####
-        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp, 
-                                separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=scale_factor, patch_size=patch_size, patch_offset=patch_offset)
+        render_pkg = render(viewpoint_cam, gaussians, pipe, bg, USE_CUSTOM_MODEL, use_trained_exp=dataset.train_test_exp,
+                                separate_sh=SPARSE_ADAM_AVAILABLE, scale_factor=current_scale_factor, patch_size=patch_size, patch_offset=patch_offset)
         image, viewspace_point_tensor, visibility_filter, radii, depth_map = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"], render_pkg["depth"]
         
         gt_full = viewpoint_cam.original_image.cuda()
@@ -245,21 +261,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         image_su = None
 
-        upscale_result = bicubic_upscale_with_gt(render_pkg, viewpoint_cam, scale_factor)
+        upscale_result = bicubic_upscale_with_gt(render_pkg, viewpoint_cam, current_scale_factor)
         image_su = upscale_result["image"]
 
         #### UPSCALE FUNC ####
-        if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
+        if USE_CUSTOM_MODEL:# and iteration > ITERATION_SWAP:
             #maker.process_image(image)
-            if iteration <= ITERATION_SWAP:
-                lr_input = downscale(gt_image, image.shape[-2:]).unsqueeze(0)
-                image_su = model(lr_input)["image"].squeeze(0)
-                #image_su = model_forward(model, lr_input)["image"].squeeze(0)
-                #image_su = model_forward(model, lr_input, viewpoint_cam)["image"].squeeze(0)
-            else:
-                render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
-                upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
-                image_su = upscale_result["image"]
+            #if iteration <= ITERATION_SWAP:
+            #    lr_input = downscale(gt_image, image.shape[-2:]).unsqueeze(0)
+            #    image_su = model(lr_input)["image"].squeeze(0)
+            #    #image_su = model_forward(model, lr_input)["image"].squeeze(0)
+            #    #image_su = model_forward(model, lr_input, viewpoint_cam)["image"].squeeze(0)
+            #else:
+            render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
+            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, current_scale_factor, original_size, model, model_edsr, iteration)
+            image_su = upscale_result["image"]
             
             #if iteration % 1000 == 0:
             #    save_image(residual_map, "_res")
@@ -293,12 +309,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #loss_ft = frequency_loss_hamming(image_su, gt_image)
             #loss_ft = depth_weighted_frequency_loss(image_su, gt_image, depth_map, alpha=4.0)
         
-            loss_spatial = get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=20)#, save_img=(iteration % 1000 == 0))
+            #loss_spatial = get_spatial_high_freq_loss_pct(image_su, gt_image, percentage=20)#, save_img=(iteration % 1000 == 0))
         
             # Loss totale combinata
             #loss_total_upscale = loss_sr + (lambda_sobel * loss_sobel) + (lambda_freq * loss_ft) + (lambda_spatial * loss_spatial)
             lambda_loss = 1 
-            loss_total_upscale = (loss_sr * lambda_loss) + (loss_spatial * (1 - lambda_loss))
+            loss_total_upscale = (loss_sr * lambda_loss)# + (loss_spatial * (1 - lambda_loss))
         
             optimizer_upscale.zero_grad()
             loss_total_upscale.backward()
@@ -384,24 +400,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     save_image(lr_image)
                     save_depth(render_pkg["depth"])
                 
-                print("\n[ITER {}] Saving Gaussians".format(iteration))
+                #print("\n[ITER {}] Saving Gaussians".format(iteration))
+                print("\n#====# Training arrived at {} iterations #====#".format(iteration))
                 #scene.save(iteration)
                 #maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
-                evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
+                #evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
                 #evaluate_dataset_on_gt(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
-                generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
+                #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
                 #evaluate_single_camera(sr_image, gt_image) # TODO_CAMERA
+                for s in [1.0, 0.5, 0.35, 0.25, 0.1]:
+                    evaluate_multiscale(s, model, scene, render, pipe, bg)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 #if USE_CUSTOM_MODEL:
                     #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
-                sys.exit(0)
+                #sys.exit(0)
 
             # Densification
             if iteration < opt.densify_until_iter:                    
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter, patch_size)
-                if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
+                if USE_CUSTOM_MODEL:# and iteration > ITERATION_SWAP:
                     # accumulo multi-vista del residuo CNN, simmetrico ad add_densification_stats
                     gr = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance)
                     gaussians.add_densification_cnn_stats(gr[:, 3], visibility_filter)
@@ -410,19 +429,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
                     gaussians_residual = None
-                    if USE_CUSTOM_MODEL and iteration > ITERATION_SWAP:
+                    if USE_CUSTOM_MODEL:# and iteration > ITERATION_SWAP:
                         gaussians_residual = compute_densify_verdict(gaussians, opt.densify_grad_threshold)
 
                     extent = scene.cameras_extent
                     if USE_CUSTOM_MODEL:
                         extent = scene.cameras_extent / patch_size[0]
                     
-                    if iteration <= ITERATION_SWAP:
-                        gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
-                                                    radii, gaussians_residual, residual_threshold, False)
-                    else:
-                        # AND: gradiente 3DGS accumulato & residuo CNN accumulato (rimappato)
-                        gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
+                    #if iteration <= ITERATION_SWAP:
+                    #    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
+                    #                                radii, gaussians_residual, residual_threshold, False)
+                    #else:
+                    #    # AND: gradiente 3DGS accumulato & residuo CNN accumulato (rimappato)
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
                                                     radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
 
                 if reset_opacity:
@@ -1869,6 +1888,82 @@ def evaluate_dataset_on_gt(scene, render_func, pipe, background, model, USE_CUST
 
     print("---- Evaluation Results ----")
     print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}")
+
+def evaluate_multiscale(scale, model, scene, render_func, pipe, background, make_video=True, gif_duration=800):
+    """Valuta la pipeline a una scala di rasterizzazione arbitraria, sfruttando il LIIF.
+
+    `scale` in (0, 1]: frazione della risoluzione GT a cui si rasterizza.
+    scale=1.0 -> render a piena risoluzione (upscale x1, il LIIF gira comunque);
+    scale=0.5 -> render a meta' e upscale x2; scale=0.1 -> render a 1/10 e upscale x10.
+
+    L'upscale chiede al modello ESATTAMENTE la dimensione della GT (`out_size`), non un
+    fattore: il rasterizzatore tronca (`int(H/scale_factor)`), quindi a scale non divisorie
+    un `scale=1/s` darebbe ±1 pixel di sfasamento e metriche non confrontabili.
+
+    Accanto al modello misura sempre la bicubica sullo STESSO render LR: e' il baseline
+    banale, senza il quale il numero assoluto a una data scala non dice nulla.
+
+    Ritorna un dict con le medie (utile per costruire la curva qualita'-vs-scala).
+    """
+    assert 0.0 < scale <= 1.0, f"scale deve stare in (0, 1], ricevuto {scale}"
+
+    scale_factor = 1.0 / scale  # il render lo usa come divisore della risoluzione
+
+    psnr_list, ssim_list, lpips_list = [], [], []
+    psnr_bic, ssim_bic, lpips_bic = [], [], []
+    frames = []
+    lr_shape = None
+
+    test_cameras = scene.getTestCameras()
+    tag = f"_s{scale:.3f}_x{scale_factor:.2f}"
+
+    with torch.no_grad():
+        for cam in tqdm(test_cameras, desc=f"Evaluating scale {scale:.3f} (x{scale_factor:.2f})"):
+            gt_image = cam.original_image.cuda()
+            out_size = gt_image.shape[-2:]  # la GT e' il tetto: si sale sempre e solo fin li'
+
+            render_pkg = render_func(cam, scene.gaussians, pipe, background, True,
+                                     scale_factor=scale_factor,
+                                     separate_sh=SPARSE_ADAM_AVAILABLE)
+            image_lr = render_pkg["render"]
+            lr_shape = tuple(image_lr.shape[-2:])
+
+            if cam.alpha_mask is not None:
+                image_lr = image_lr * downscale(cam.alpha_mask.cuda(), lr_shape)
+
+            image_sr = model(image_lr.unsqueeze(0), out_size=out_size)["image"].squeeze(0)
+            image_bic = upscale_bicubical(image_lr, out_size)
+
+            p, s, l = compute_metrics(image_sr, gt_image)
+            psnr_list.append(p); ssim_list.append(s); lpips_list.append(l)
+
+            p_b, s_b, l_b = compute_metrics(image_bic, gt_image)
+            psnr_bic.append(p_b); ssim_bic.append(s_b); lpips_bic.append(l_b)
+
+            if make_video:
+                frame = image_sr.clamp(0, 1).detach().cpu().permute(1, 2, 0).numpy()
+                frames.append(Image.fromarray((frame * 255).astype(np.uint8), mode="RGB"))
+
+    n = len(test_cameras)
+    result = {
+        "scale": scale, "upscale_factor": scale_factor, "lr_shape": lr_shape,
+        "psnr": sum(psnr_list) / n, "ssim": sum(ssim_list) / n, "lpips": sum(lpips_list) / n,
+        "psnr_bicubic": sum(psnr_bic) / n, "ssim_bicubic": sum(ssim_bic) / n,
+        "lpips_bicubic": sum(lpips_bic) / n,
+    }
+
+    print(f"---- Multiscale eval: render {scale:.3f} ({lr_shape[1]}x{lr_shape[0]}) -> upscale x{scale_factor:.2f} ----")
+    print(f"model   PSNR: {result['psnr']:.4f}  SSIM: {result['ssim']:.4f}  LPIPS: {result['lpips']:.4f}")
+    print(f"bicubic PSNR: {result['psnr_bicubic']:.4f}  SSIM: {result['ssim_bicubic']:.4f}  LPIPS: {result['lpips_bicubic']:.4f}")
+    print(f"NG: {scene.gaussians.get_xyz.shape[0]}")
+
+    if make_video and frames:
+        save_image(np.array(frames[-1]), f"_multiscale{tag}")
+        path = f"output_saved/model{tag}.gif"
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=gif_duration, loop=1)
+        print(f"Video salvato: {path}")
+
+    return result
 
 def evaluate_single_camera(image, gt_image):
     psnr, ssim, lpips_val = compute_metrics(image, gt_image)

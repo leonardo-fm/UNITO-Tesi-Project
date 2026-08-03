@@ -5,7 +5,12 @@
       "Read(//home/gslo/.local/share/claude/versions/**)",
       "Bash(conda env *)",
       "Read(//home/gslo/miniconda3/**)",
-      "Read(//home/gslo/anaconda3/**)"
+      "Read(//home/gslo/anaconda3/**)",
+      "WebFetch(domain:www.anthropic.com)",
+      "Bash(claude update *)",
+      "Bash(echo \"---exit:$?---\")",
+      "Bash(claude --version)",
+      "Read(//home/gslo/.claude/**)"
     ]
   }
 }
