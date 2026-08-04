@@ -30,10 +30,11 @@ docker-compose.local.yml
 # Jupyter notebook
 .ipynb_checkpoints/
 
-# Cartella dati da non versionare
+# Cartelle da non versionare
 data/
 dataset/
+autoencoder/dataset/
 output/
 output_saved/
-image-gs/
+output_saved_2/
 EDSR/

@@ -32,7 +32,7 @@ import random
 import math
 import numpy as np
 from cnn_models import cnn_model_v3 as cnn_model
-from cnn_models import LIIF_model_v1_LE as liif_model
+from cnn_models import LIIF_model_v1_NO_unfolding as liif_model
 from cnn_models.learnable_downsampler import LearnableDownsampler
 from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
@@ -104,6 +104,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     patch_size = (patch, patch)
     patch_offset = calculate_offsets_range_from_norm((0.0, 0.0), patch_size)
     
+    # python train.py -s data/bicycle/images_8 --eval --opacity_reset_interval 31000
     #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
     #            final_size=original_size, scene_extent=scene.cameras_extent).cuda()
     model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, mlp_depth=1, mlp_hidden=64, 
@@ -1912,6 +1913,7 @@ def evaluate_multiscale(scale, model, scene, render_func, pipe, background, make
     psnr_list, ssim_list, lpips_list = [], [], []
     psnr_bic, ssim_bic, lpips_bic = [], [], []
     frames = []
+    frames_bic = []
     lr_shape = None
 
     test_cameras = scene.getTestCameras()
@@ -1943,6 +1945,8 @@ def evaluate_multiscale(scale, model, scene, render_func, pipe, background, make
             if make_video:
                 frame = image_sr.clamp(0, 1).detach().cpu().permute(1, 2, 0).numpy()
                 frames.append(Image.fromarray((frame * 255).astype(np.uint8), mode="RGB"))
+                frame_b = image_bic.clamp(0, 1).detach().cpu().permute(1, 2, 0).numpy()
+                frames_bic.append(Image.fromarray((frame_b * 255).astype(np.uint8), mode="RGB"))
 
     n = len(test_cameras)
     result = {
@@ -1962,6 +1966,14 @@ def evaluate_multiscale(scale, model, scene, render_func, pipe, background, make
         path = f"output_saved/model{tag}.gif"
         frames[0].save(path, save_all=True, append_images=frames[1:], duration=gif_duration, loop=1)
         print(f"Video salvato: {path}")
+
+        # stessa vista, stesso render LR, ma upscalata con la bicubica: e' il baseline
+        # banale, va guardato accanto al modello e non da solo
+        save_image(np.array(frames_bic[-1]), f"_multiscale{tag}_bicubic")
+        #path_bic = f"output_saved/bicubic{tag}.gif"
+        #frames_bic[0].save(path_bic, save_all=True, append_images=frames_bic[1:],
+        #                   duration=gif_duration, loop=1)
+        #print(f"Video salvato: {path_bic}")
 
     return result
 

@@ -10,7 +10,14 @@
       "Bash(claude update *)",
       "Bash(echo \"---exit:$?---\")",
       "Bash(claude --version)",
-      "Read(//home/gslo/.claude/**)"
+      "Read(//home/gslo/.claude/**)",
+      "Bash(awk *)",
+      "Bash(sed -n *)",
+      "Bash(python3 -c ' *)",
+      "Skill(update-config)",
+      "Bash(grep -iE '\\\\.\\(pth|pt|ckpt|ply|png|jpg|jpeg|npy|npz|zip|log|csv\\)$|^output/|^data/')",
+      "Bash(git status *)",
+      "Bash(git count-objects *)"
     ]
   }
 }
