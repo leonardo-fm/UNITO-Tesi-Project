@@ -34,7 +34,6 @@ import numpy as np
 from cnn_models import cnn_model_v3 as cnn_model
 from cnn_models import LIIF_model_v1_NO_unfolding as liif_model
 from cnn_models.learnable_downsampler import LearnableDownsampler
-from EDSR.src.model.edsr import EDSR as edsr
 import matplotlib.pyplot as plt
 import kornia
 
@@ -93,6 +92,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     ################## COSE MIE ###################
     USE_CUSTOM_MODEL = True # PER SELEZIONARE SE FARE ADDESTRAMENTO NORMALE O MENO
+    USE_CUSTOM_DENSIFY_AND_PRUNE = True
     scale_factor = 2 if USE_CUSTOM_MODEL else 1 # MODIFICARE QUI L'AUMENTO DI RENDERING
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
@@ -111,13 +111,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 upscale_factor=scale_factor, final_size=original_size, 
                 scene_extent=scene.cameras_extent).cuda()
     #ITERATION_SWAP = 000
-    RESOLUTION_RANGE=[scale_factor, scale_factor*2]
+    RESOLUTION_RANGE=[scale_factor, scale_factor]
     RESOLUTION_MIN, RESOLUTION_MAX = min(RESOLUTION_RANGE), max(RESOLUTION_RANGE)
     RESOLUTION_VARIABLE = USE_CUSTOM_MODEL and RESOLUTION_MIN != RESOLUTION_MAX
     RESOLUTION_START = 15000
     #downsampler = LearnableDownsampler(scale=scale_factor, hidden=32, n_blocks=2).cuda()
     #model = cnn_model.GaussianImplicitUpscalerYCbCr(hidden_dim=128, final_size=original_size).cuda()
-    optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-3)
+    optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-4)
     #optimizer_downsampler = torch.optim.Adam(downsampler.parameters(), lr=1e-4)
     residual_threshold = 0 # 1 ci basiamo statisticamente solo sul residuo, 0 tutte
     depth_balance = 1 # 1 non contntiamo depth, 0 contiamo solo depth
@@ -125,15 +125,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     #torch.autograd.set_detect_anomaly(True)
 
     maker = GifMaker()
-
-    if USE_CUSTOM_MODEL:
-        model_edsr = None
-    #    args = Namespace(n_resblocks=16, n_feats=64, scale=[4], rgb_range=255, n_colors=3, res_scale=1)
-    #    model_edsr = edsr(args).cuda()
-    #    model_edsr.eval()
-    #    state_dict = torch.load("EDSR/weight/edsr_baseline_x4-6b446fab.pt")
-    #    model_edsr.load_state_dict(state_dict, strict=True)
-    ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -206,7 +197,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         gt_full = viewpoint_cam.original_image.cuda()
         gt_image = crop_gt_image(gt_full, gt_full, patch_size, patch_offset)
 
-        #upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model, model_edsr, iteration)
+        #upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, scale_factor, original_size, model, iteration)
         #image_su = upscale_result["image"]
 
         if viewpoint_cam.alpha_mask is not None:
@@ -275,7 +266,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #    #image_su = model_forward(model, lr_input, viewpoint_cam)["image"].squeeze(0)
             #else:
             render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
-            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, current_scale_factor, original_size, model, model_edsr, iteration)
+            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, current_scale_factor, original_size, model, iteration)
             image_su = upscale_result["image"]
             
             #if iteration % 1000 == 0:
@@ -405,15 +396,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n#====# Training arrived at {} iterations #====#".format(iteration))
                 #scene.save(iteration)
                 #maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
-                #evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
+                evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
                 #evaluate_dataset_on_gt(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
-                #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
                 #evaluate_single_camera(sr_image, gt_image) # TODO_CAMERA
-                for s in [1.0, 0.5, 0.35, 0.25, 0.1]:
-                    evaluate_multiscale(s, model, scene, render, pipe, bg)
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
                 #if USE_CUSTOM_MODEL:
-                    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
+                #    #generate_tangent_field(render_pkg, gaussians, viewpoint_cam, tangent=False, sample_step=2, vector_scale=0.2)
+                #    #generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, USE_CUSTOM_MODEL, scale_factor=scale_factor, show_residuals=False, show_depth_map=False)
+                #    for s in [1.0, 0.5, 0.35, 0.25, 0.1]:
+                #        evaluate_multiscale(s, model, scene, render, pipe, bg)
                 #sys.exit(0)
 
             # Densification
@@ -421,7 +412,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter, patch_size)
-                if USE_CUSTOM_MODEL:# and iteration > ITERATION_SWAP:
+                if USE_CUSTOM_MODEL and USE_CUSTOM_DENSIFY_AND_PRUNE:# and iteration > ITERATION_SWAP:
                     # accumulo multi-vista del residuo CNN, simmetrico ad add_densification_stats
                     gr = compute_gaussian_residual(residual_map, render_pkg, gaussians, depth_balance=depth_balance)
                     gaussians.add_densification_cnn_stats(gr[:, 3], visibility_filter)
@@ -430,12 +421,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
                     gaussians_residual = None
-                    if USE_CUSTOM_MODEL:# and iteration > ITERATION_SWAP:
+                    if USE_CUSTOM_MODEL and USE_CUSTOM_DENSIFY_AND_PRUNE:# and iteration > ITERATION_SWAP:
                         gaussians_residual = compute_densify_verdict(gaussians, opt.densify_grad_threshold)
 
                     extent = scene.cameras_extent
                     if USE_CUSTOM_MODEL:
-                        extent = scene.cameras_extent / patch_size[0]
+                        extent = scene.cameras_extent / patch_size[0] # per patch
                     
                     #if iteration <= ITERATION_SWAP:
                     #    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
@@ -443,7 +434,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     #else:
                     #    # AND: gradiente 3DGS accumulato & residuo CNN accumulato (rimappato)
                     gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, size_threshold,
-                                                    radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
+                                                    radii, gaussians_residual, residual_threshold, 
+                                                    (USE_CUSTOM_MODEL and USE_CUSTOM_DENSIFY_AND_PRUNE))
 
                 if reset_opacity:
                     gaussians.reset_opacity()
@@ -631,7 +623,7 @@ def downscale(image, original_size):
     return upscaled.squeeze(0).clamp(0, 1) # clamp per evitare artefatti fuori range [0,1]
 
 ### UPSCALE ###
-def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model, model_edsr, iteration=0):
+def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size, model, iteration=0):
     ##### UPSCALE #####
     #if iteration < 4000:
     #else:
@@ -641,7 +633,6 @@ def upscale_function(render_pkg, gaussians, camera, scale_factor, original_size,
         alpha_mask = downscale(alpha_mask, render_pkg["render"].shape[-2:])
         render_pkg["render"] = render_pkg["render"] * alpha_mask
 
-    #result = EDSR_upscale(render_pkg, model_edsr)
     result = cnn_upscale(render_pkg, model, camera)
     #result = bicubic_upscale_with_gt(render_pkg, camera, scale_factor)
     #result = tangent_upscale(render_pkg, gaussians, camera, scale_factor, original_size)
@@ -1328,6 +1319,7 @@ def generate_rotation_video(gaussians, scene, pipe, bg, original_size, model, US
         frames.append(img)
     
     # Salva il video MP4 usando PIL
+    os.makedirs("output_saved", exist_ok=True)
     frames[0].save(
         "output_saved/model.gif",
         save_all=True,
@@ -1367,6 +1359,7 @@ def save_pixel_debug(custom_screenspace_points, image, sample_step=1):
     plt.scatter(x, y, s=1, c=colors)
     plt.axis('off')
     plt.tight_layout()
+    os.makedirs("output_saved", exist_ok=True)
     plt.savefig("output_saved/debug.png", dpi=300)
     plt.close()
 
@@ -1437,6 +1430,7 @@ def visualize_gradient(render_pkg, tangent=False, sample_step=10, vector_scale=1
 
     plt.axis('off')
     plt.tight_layout()
+    os.makedirs("output_saved", exist_ok=True)
     if not tangent:
         plt.savefig(f"output_saved/gradient_with_vectors.png", dpi=300)
     else:
@@ -1563,6 +1557,7 @@ def generate_tangent_field(render_pkg, gaussians, camera, tangent=False, sample_
 
     plt.axis('off')
     plt.tight_layout()
+    os.makedirs("output_saved", exist_ok=True)
     if not tangent:
         plt.savefig("output_saved/gradient_bicycle.png", dpi=300)
     else:
@@ -1678,6 +1673,7 @@ def visualize_gradient_hr(render_pkg, gaussians, viewpoint_cam, scale_factor, ta
 
     plt.axis('off')
     plt.tight_layout()
+    os.makedirs("output_saved", exist_ok=True)
     if not tangent:
         plt.savefig("output_saved/gradient_hr.png", dpi=300)
     else:
@@ -1713,6 +1709,7 @@ def save_image(image, postfix=""):
         image = (image * 255).astype(np.uint8)
 
     img = Image.fromarray(image)
+    os.makedirs("output_saved", exist_ok=True)
     img.save(f"output_saved/image{postfix}.png")
     print("Immagine crop salvata")
 
@@ -1747,6 +1744,7 @@ def save_depth(depth, postfix=""):
     depth = (depth * 255).astype(np.uint8)
 
     img = Image.fromarray(depth)  # 'L' grayscale
+    os.makedirs("output_saved", exist_ok=True)
     img.save(f"output_saved/depth{postfix}.png")
 
 class GifMaker:
@@ -1844,7 +1842,7 @@ def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MOD
         image = render_pkg["render"]
         
         if USE_CUSTOM_MODEL:
-            upscale_result = upscale_function(render_pkg, scene.gaussians, cam, scale_factor, original_size, model, None, None)
+            upscale_result = upscale_function(render_pkg, scene.gaussians, cam, scale_factor, original_size, model, None)
             image = upscale_result["image"]
 
         psnr, ssim, lpips_val = compute_metrics(image, gt_image)
@@ -1963,6 +1961,7 @@ def evaluate_multiscale(scale, model, scene, render_func, pipe, background, make
 
     if make_video and frames:
         save_image(np.array(frames[-1]), f"_multiscale{tag}")
+        os.makedirs("output_saved", exist_ok=True)
         path = f"output_saved/model{tag}.gif"
         frames[0].save(path, save_all=True, append_images=frames[1:], duration=gif_duration, loop=1)
         print(f"Video salvato: {path}")
