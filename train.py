@@ -32,7 +32,7 @@ import random
 import math
 import numpy as np
 from cnn_models import cnn_model_v3 as cnn_model
-from cnn_models import LIIF_model_v1_NO_unfolding as liif_model
+from cnn_models import LIIF_model_v2 as liif_model
 from cnn_models.learnable_downsampler import LearnableDownsampler
 import matplotlib.pyplot as plt
 import kornia
@@ -97,7 +97,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
-    patch_start = 0.75
+    patch_start = 1
     patch_end = 1
     PATCH_ITERATIONS = 15000
     patch = 1 if USE_CUSTOM_MODEL else 1.0
@@ -107,9 +107,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     # python train.py -s data/bicycle/images_8 --eval --opacity_reset_interval 31000
     #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
     #            final_size=original_size, scene_extent=scene.cameras_extent).cuda()
-    model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, mlp_depth=1, mlp_hidden=64, 
+    model = liif_model.GaussianImplicitUpscaler(hidden_dim=128, mlp_depth=2, mlp_hidden=128, 
                 upscale_factor=scale_factor, final_size=original_size, 
                 scene_extent=scene.cameras_extent).cuda()
+    #model.use_ve = False
+    #model.use_pe = False
     #ITERATION_SWAP = 000
     RESOLUTION_RANGE=[scale_factor, scale_factor]
     RESOLUTION_MIN, RESOLUTION_MAX = min(RESOLUTION_RANGE), max(RESOLUTION_RANGE)

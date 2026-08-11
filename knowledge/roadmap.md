@@ -1,0 +1,52 @@
+# Prossimi passi, in ordine
+
+1. **Riconferma del voto ancorato** a ×2 e ×4 (il 21.62/703k era col 2-su-3) + verifica su
+   seconda scena (lego) che non regali qualità dove il vanilla va già bene.
+2. **Confronto iso-tempo.** Misura, non modellistica; può ribaltare la conclusione da solo.
+   Trappola: scheduler ancorati alle iterazioni → due run *completi* di lunghezza diversa con
+   scheduler compressi, mai un run troncato.
+3. **Diagnostico affine** sulla scena difficile (PSNR ~21 inchiodato mentre SSIM/LPIPS si
+   muovono): fit affine per-canale render→GT prima delle metriche, due numeri stampati.
+   - **3b (solo se il 3 conferma il problema):** correzione per-camera **a training-time**, non
+     solo diagnostica — un piccolo termine affine (o solo esposizione/luminanza) per camera,
+     imparato insieme alla scena (stile appearance embedding NeRF-in-the-wild/GLO), per assorbire
+     la variazione di esposizione/white-balance tra foto senza buttare via il colore. Idea
+     scartata in partenza: allenare tutto solo su luminanza — non risolve l'esposizione (che vive
+     comunque nel canale di luminanza) e perde i bordi isoluminanti (colore a parità di
+     luminosità), quindi rischia di peggiorare la geometria invece di migliorarla. Non testato,
+     stima non confermata.
+4. **Dare alla CNN i segnali di incertezza del rasterizzatore** (alpha accumulato, densità di
+   Gaussiane per pixel, depth): l'errore 3DGS non è nell'immagine LR, ma il rasterizzatore lo sa.
+5. **Togliere il `detach` sul render** con peso piccolo e warmup. È l'unica che può anche
+   peggiorare le cose.
+6. **Disaccoppiare `size_threshold` da `opacity_reset_interval`** (`train.py:424`, attualmente
+   `size_threshold = 20 if iteration > opt.opacity_reset_interval else None`): dargli una propria
+   soglia/intervallo invece di riusare la stessa condizione del reset. Con `densify custom`
+   (opacity reset disattivato spingendo `opacity_reset_interval` oltre la durata del training) il
+   prune per dimensione non scatta mai — verificare se riattivarlo su un proprio intervallo
+   recupera il salto LPIPS osservato (vedi discussione sotto) senza reintrodurre il rischio di
+   estinzione di massa del reset a LR (`experiments-lowres-training.md`). Provare anche a
+   variare la frequenza del prune per dimensione (più o meno spesso) per capire la sensibilità.
+7. **LIIF + densify CNN-guidato (`USE_CUSTOM_DENSIFY_AND_PRUNE`) con opacity reset riattivato**
+   (invece di disattivato come finora, `experiments-cluster-baseline-bicycle.md`): capire se si
+   riesce a far convivere le due cose senza cadere nell'estinzione di massa documentata in
+   `experiments-lowres-training.md` (gradiente di opacità ~scale² più debole a LR, gaussiane
+   sub-pixel che non recuperano dopo il reset). Se funziona, si riottiene anche il prune per
+   dimensione (punto 6) come effetto collaterale positivo del reset attivo, senza doverlo
+   disaccoppiare a mano.
+
+Nota (2026-08-10): `size_threshold` (train.py:424) è tarato su upstream 3DGS per aspettare il
+primo ciclo di opacity reset prima di potare per dimensione (le gaussiane grandi a inizio
+training sono coperture legittime, non difetti). Alzare `opacity_reset_interval` oltre la durata
+del training per disattivare il reset (`densify custom`) riusa la stessa condizione e spegne
+*anche* il prune per dimensione per tutto il training — effetto collaterale non voluto, non
+un'ablation pulita. Coerente con la firma nei risultati: LIIF/bicubica con `densify custom`
+perdono molto più in LPIPS (~15-17% relativo) che in PSNR (~1%) rispetto a `densify vanilla` —
+segnale di perdita di alta frequenza specifica, non degrado uniforme (vedi
+`experiments-cluster-baseline-bicycle.md`).
+
+## Rami chiusi (fuori da questa lista, non riaprire senza nuova idea)
+
+- **PE 3D + View Encoding (VE) nel decoder LIIF**: esplorazione laterale (non originariamente in
+  questa lista), chiusa il 2026-08-09 come RULED OUT. Dettagli in
+  [experiments-pe-ve-liif](experiments-pe-ve-liif.md).
