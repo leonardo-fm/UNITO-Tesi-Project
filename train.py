@@ -97,6 +97,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
     image_index = 0 # 3 (frontale), 8 (alberi), 10 (case distanti)
     
+    SIZE_PRUNE_FROM_ITER = 3000  # iterazione dopo cui il prune per dimensione e attivo
+    SIZE_PRUNE_INTERVAL = 100    # ogni quante iterazioni potare per dimensione
+    MAX_SCREEN_SIZE = 20         # size_threshold in screen space
+
     patch_start = 1
     patch_end = 1
     PATCH_ITERATIONS = 15000
@@ -107,7 +111,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     # python train.py -s data/bicycle/images_8 --eval --opacity_reset_interval 31000
     #model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor, 
     #            final_size=original_size, scene_extent=scene.cameras_extent).cuda()
-    model = liif_model.GaussianImplicitUpscaler(hidden_dim=128, mlp_depth=2, mlp_hidden=128, 
+    model = liif_model.GaussianImplicitUpscaler(hidden_dim=64, mlp_depth=1, mlp_hidden=64, 
                 upscale_factor=scale_factor, final_size=original_size, 
                 scene_extent=scene.cameras_extent).cuda()
     #model.use_ve = False
@@ -398,7 +402,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n#====# Training arrived at {} iterations #====#".format(iteration))
                 #scene.save(iteration)
                 #maker.process_image(image, save=True, filename="output_saved/3dgs_lr.gif")
-                evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
+                evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size, elapsed=progress_bar.format_dict['elapsed'])
                 #evaluate_dataset_on_gt(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size)
                 #evaluate_single_camera(sr_image, gt_image) # TODO_CAMERA
                 ######################## SALVIAMO ANCHE IL VIDEO QUI ########################
@@ -421,7 +425,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 reset_opacity = iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter)
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
-                    size_threshold = 20 if iteration > opt.opacity_reset_interval else None
+                    #size_threshold = 20 if iteration > opt.opacity_reset_interval else None
+                    size_threshold = MAX_SCREEN_SIZE if (iteration > SIZE_PRUNE_FROM_ITER and iteration % SIZE_PRUNE_INTERVAL == 0) else None
                     gaussians_residual = None
                     if USE_CUSTOM_MODEL and USE_CUSTOM_DENSIFY_AND_PRUNE:# and iteration > ITERATION_SWAP:
                         gaussians_residual = compute_densify_verdict(gaussians, opt.densify_grad_threshold)
@@ -1828,7 +1833,7 @@ def compute_metrics(image, gt):
     return psnr.item(), ssim_val.item(), lpips_val
 
 # usare questo per farlo fuznionare: python train.py -s data/bicycle/images_8 --eval
-def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size):
+def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size, elapsed=None):
     psnr_list = []
     ssim_list = []
     lpips_list = []
@@ -1854,7 +1859,7 @@ def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MOD
         lpips_list.append(lpips_val)
 
     print("---- Evaluation Results ----")
-    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}\nNG: {scene.gaussians.get_xyz.shape[0]}")
+    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}\nNG: {scene.gaussians.get_xyz.shape[0]}\nTime: {tqdm.format_interval(elapsed)}")
 
 def evaluate_dataset_on_gt(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size):
     psnr_list = []

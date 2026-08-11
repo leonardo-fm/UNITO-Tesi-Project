@@ -19,14 +19,12 @@
    Gaussiane per pixel, depth): l'errore 3DGS non è nell'immagine LR, ma il rasterizzatore lo sa.
 5. **Togliere il `detach` sul render** con peso piccolo e warmup. È l'unica che può anche
    peggiorare le cose.
-6. **Disaccoppiare `size_threshold` da `opacity_reset_interval`** (`train.py:424`, attualmente
-   `size_threshold = 20 if iteration > opt.opacity_reset_interval else None`): dargli una propria
-   soglia/intervallo invece di riusare la stessa condizione del reset. Con `densify custom`
-   (opacity reset disattivato spingendo `opacity_reset_interval` oltre la durata del training) il
-   prune per dimensione non scatta mai — verificare se riattivarlo su un proprio intervallo
-   recupera il salto LPIPS osservato (vedi discussione sotto) senza reintrodurre il rischio di
-   estinzione di massa del reset a LR (`experiments-lowres-training.md`). Provare anche a
-   variare la frequenza del prune per dimensione (più o meno spesso) per capire la sensibilità.
+6. ~~**Disaccoppiare `size_threshold` da `opacity_reset_interval`**~~ — **FATTO / RULED OUT
+   (2026-08-11)**, vedi [experiments-size-prune-decouple](experiments-size-prune-decouple.md).
+   Modifica implementata (costanti `SIZE_PRUNE_*` in `train.py`), ma il size-prune da solo (reset
+   off) è **neutro**: LPIPS 0.2890→0.2875, PSNR −0.056 dB, SSIM piatto. L'ipotesi che fosse il
+   size-prune mancante a costare il salto LPIPS di `densify custom` non regge — il colpevole è
+   altrove.
 7. **LIIF + densify CNN-guidato (`USE_CUSTOM_DENSIFY_AND_PRUNE`) con opacity reset riattivato**
    (invece di disattivato come finora, `experiments-cluster-baseline-bicycle.md`): capire se si
    riesce a far convivere le due cose senza cadere nell'estinzione di massa documentata in

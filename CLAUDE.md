@@ -31,6 +31,12 @@ corso, non tutta la cartella.
   (2026-08-10)
 - [knowledge/experiments-cluster-baseline-bicycle.md](knowledge/experiments-cluster-baseline-bicycle.md) —
   numeri di riferimento su hardware reale (cluster UNITO), scena bicycle
+- [knowledge/experiments-size-prune-decouple.md](knowledge/experiments-size-prune-decouple.md) —
+  prune per dimensione sganciato da opacity_reset_interval, reset+densify-CNN non esplode ma
+  peggiora LPIPS, size-prune da solo (reset off) neutro → punto 6 RULED OUT (2026-08-11)
+- [knowledge/experiments-count-vs-placement.md](knowledge/experiments-count-vs-placement.md) —
+  il salto LPIPS di densify custom è muro di CONTEGGIO non piazzamento; l'AND CNN-guidato batte
+  il gradiente puro a parità di budget (2026-08-11)
 
 ### Architettura del codice
 - [knowledge/architecture-train.md](knowledge/architecture-train.md) — `train.py`: switch
