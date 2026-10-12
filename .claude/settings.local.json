@@ -1,4 +1,8 @@
 {
+  "statusLine": {
+    "type": "command",
+    "command": "node /scratch/UNITO-Tesi/.claude/statusline-command.js"
+  },
   "permissions": {
     "allow": [
       "Bash(bash /home/gslo/.claude/statusline-command.sh)",

@@ -7,6 +7,10 @@
    scheduler compressi, mai un run troncato.
 3. **Diagnostico affine** sulla scena difficile (PSNR ~21 inchiodato mentre SSIM/LPIPS si
    muovono): fit affine per-canale render→GT prima delle metriche, due numeri stampati.
+   **IN CORSO (2026-08-11)**, vedi [experiments-affine-diagnostic](experiments-affine-diagnostic.md):
+   strumento pronto (`affine_corrected_psnr` + riga `PSNR_affine` in `evaluate_dataset`). Su
+   **bicycle** (scena buona) l'affine guadagna solo +0.42 dB → tetto strutturale, non esposizione.
+   Manca la riga sulla **scena difficile a 21 dB**: è quel numero che decide se aprire il 3b.
    - **3b (solo se il 3 conferma il problema):** correzione per-camera **a training-time**, non
      solo diagnostica — un piccolo termine affine (o solo esposizione/luminanza) per camera,
      imparato insieme alla scena (stile appearance embedding NeRF-in-the-wild/GLO), per assorbire
@@ -15,22 +19,24 @@
      comunque nel canale di luminanza) e perde i bordi isoluminanti (colore a parità di
      luminosità), quindi rischia di peggiorare la geometria invece di migliorarla. Non testato,
      stima non confermata.
-4. **Dare alla CNN i segnali di incertezza del rasterizzatore** (alpha accumulato, densità di
-   Gaussiane per pixel, depth): l'errore 3DGS non è nell'immagine LR, ma il rasterizzatore lo sa.
-5. **Togliere il `detach` sul render** con peso piccolo e warmup. È l'unica che può anche
-   peggiorare le cose.
-6. ~~**Disaccoppiare `size_threshold` da `opacity_reset_interval`**~~ — **FATTO / RULED OUT
+4. ~~**Togliere il `detach` sul render** con peso piccolo e warmup~~ — **FATTO / RULED OUT
+   (2026-08-12)**, vedi [experiments-render-grad-to-gaussians](experiments-render-grad-to-gaussians.md).
+   `grad_scale_tensor` + `RENDER_GRAD_*` in `train.py` (peso 0.1, warmup 5000). Il gradiente SR
+   verso le gaussiane non è una leva di qualità: passa solo dalla densify (conteggio) e a
+   iso-conteggio piazza uguale o un filo peggio del gradiente puro. Warmup 15000 = neutro (coincide
+   con `densify_until_iter`).
+5. ~~**Disaccoppiare `size_threshold` da `opacity_reset_interval`**~~ — **FATTO / RULED OUT
    (2026-08-11)**, vedi [experiments-size-prune-decouple](experiments-size-prune-decouple.md).
    Modifica implementata (costanti `SIZE_PRUNE_*` in `train.py`), ma il size-prune da solo (reset
    off) è **neutro**: LPIPS 0.2890→0.2875, PSNR −0.056 dB, SSIM piatto. L'ipotesi che fosse il
    size-prune mancante a costare il salto LPIPS di `densify custom` non regge — il colpevole è
    altrove.
-7. **LIIF + densify CNN-guidato (`USE_CUSTOM_DENSIFY_AND_PRUNE`) con opacity reset riattivato**
+6. **LIIF + densify CNN-guidato (`USE_CUSTOM_DENSIFY_AND_PRUNE`) con opacity reset riattivato**
    (invece di disattivato come finora, `experiments-cluster-baseline-bicycle.md`): capire se si
    riesce a far convivere le due cose senza cadere nell'estinzione di massa documentata in
    `experiments-lowres-training.md` (gradiente di opacità ~scale² più debole a LR, gaussiane
    sub-pixel che non recuperano dopo il reset). Se funziona, si riottiene anche il prune per
-   dimensione (punto 6) come effetto collaterale positivo del reset attivo, senza doverlo
+   dimensione (punto 5) come effetto collaterale positivo del reset attivo, senza doverlo
    disaccoppiare a mano.
 
 Nota (2026-08-10): `size_threshold` (train.py:424) è tarato su upstream 3DGS per aspettare il

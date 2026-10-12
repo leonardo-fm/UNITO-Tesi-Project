@@ -37,6 +37,12 @@ corso, non tutta la cartella.
 - [knowledge/experiments-count-vs-placement.md](knowledge/experiments-count-vs-placement.md) —
   il salto LPIPS di densify custom è muro di CONTEGGIO non piazzamento; l'AND CNN-guidato batte
   il gradiente puro a parità di budget (2026-08-11)
+- [knowledge/experiments-affine-diagnostic.md](knowledge/experiments-affine-diagnostic.md) —
+  diagnostico affine per-canale render→GT; su bicycle il tetto PSNR è strutturale (affine +0.42
+  dB), scena difficile ancora da girare (2026-08-11)
+- [knowledge/experiments-render-grad-to-gaussians.md](knowledge/experiments-render-grad-to-gaussians.md) —
+  gradiente SR (CNN) che risale alle gaussiane (no detach, peso+warmup); a iso-conteggio non batte
+  il gradiente puro, effetto solo via densify → RULED OUT (2026-08-12)
 
 ### Architettura del codice
 - [knowledge/architecture-train.md](knowledge/architecture-train.md) — `train.py`: switch

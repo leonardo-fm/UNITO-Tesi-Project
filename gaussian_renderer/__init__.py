@@ -10,22 +10,19 @@
 #
 
 import torch
-import torch.nn.functional as F
 import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh
 
-import numpy as np
-
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, USE_CUSTOM_MODEL, scaling_modifier = 1.0, 
-            separate_sh = False, override_color = None, use_trained_exp=False, scale_factor=1, patch_size=(1.0, 1.0), patch_offset=(0.0, 0.0)):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0,
+            separate_sh = False, override_color = None, use_trained_exp=False, scale_factor=1):
     """
-    Render the scene. 
-    
+    Render the scene.
+
     Background tensor (bg_color) must be on GPU!
     """
- 
+
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
     try:
@@ -33,70 +30,26 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     except:
         pass
 
-    if USE_CUSTOM_MODEL:
-        W = viewpoint_camera.image_width
-        H = viewpoint_camera.image_height
+    # Set up rasterization configuration. scale_factor abbassa la risoluzione di render
+    # (metodo: training a bassa risoluzione, recupero full-res tramite upscaler).
+    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
 
-        su, sv = patch_size   # Percentuale larghezza/altezza (es. 0.5, 0.5)
-        u0, v0 = patch_offset # Offset da 0 a 1 (es. 0.2, 0.2)
-
-        # Set up rasterization configuration
-        tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
-        tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
-
-        # 1. Scala: l'intero range 1.0 viene espanso in base a 1/su
-        sx = 1.0 / su
-        sy = 1.0 / sv
-
-        # 2. Traslazione: 
-        # Il centro della patch in coordinate 0..1 è (u0 + su/2)
-        # Dobbiamo portarlo al centro di NDC (0.0) e scalare.
-        tx = (1.0 - 2.0 * u0 - su) / su
-        ty = (1.0 - 2.0 * v0 - sv) / sv
-
-        # Matrice di trasformazione Row-Major (come usata in 3DGS/PyTorch)
-        crop = torch.tensor([
-            [sx,  0,  0, 0],
-            [ 0, sy,  0, 0],
-            [ 0,  0,  1, 0],
-            [tx, ty,  0, 1]  # Traslazione in fondo per moltiplicazione V * M
-        ], dtype=torch.float32, device=viewpoint_camera.full_proj_transform.device)
-
-        raster_settings = GaussianRasterizationSettings(
-            image_height=int(viewpoint_camera.image_height * sv / scale_factor),
-            image_width=int(viewpoint_camera.image_width * su / scale_factor),
-            tanfovx=tanfovx * su,
-            tanfovy=tanfovy * sv,
-            bg=bg_color,
-            scale_modifier=scaling_modifier,
-            viewmatrix=viewpoint_camera.world_view_transform,
-            projmatrix=viewpoint_camera.full_proj_transform @ crop,
-            sh_degree=pc.active_sh_degree,
-            campos=viewpoint_camera.camera_center,
-            prefiltered=False,
-            debug=pipe.debug,
-            antialiasing=pipe.antialiasing
-        )
-    else:
-        # Set up rasterization configuration
-        tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
-        tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
-        
-        raster_settings = GaussianRasterizationSettings(
-            image_height=int(viewpoint_camera.image_height / scale_factor),
-            image_width=int(viewpoint_camera.image_width / scale_factor),
-            tanfovx=tanfovx,
-            tanfovy=tanfovy,
-            bg=bg_color,
-            scale_modifier=scaling_modifier,
-            viewmatrix=viewpoint_camera.world_view_transform,
-            projmatrix=viewpoint_camera.full_proj_transform,
-            sh_degree=pc.active_sh_degree,
-            campos=viewpoint_camera.camera_center,
-            prefiltered=False,
-            debug=pipe.debug,
-            antialiasing=pipe.antialiasing
-        )
+    raster_settings = GaussianRasterizationSettings(
+        image_height=int(viewpoint_camera.image_height / scale_factor),
+        image_width=int(viewpoint_camera.image_width / scale_factor),
+        tanfovx=tanfovx,
+        tanfovy=tanfovy,
+        bg=bg_color,
+        scale_modifier=scaling_modifier,
+        viewmatrix=viewpoint_camera.world_view_transform,
+        projmatrix=viewpoint_camera.full_proj_transform,
+        sh_degree=pc.active_sh_degree,
+        campos=viewpoint_camera.camera_center,
+        prefiltered=False,
+        debug=pipe.debug,
+        antialiasing=pipe.antialiasing
+    )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
@@ -158,20 +111,6 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             rotations = rotations,
             cov3D_precomp = cov3D_precomp)
 
-    if USE_CUSTOM_MODEL:
-        # ============================================ #
-        # per generare la view point space necessaria al calcolo del residuo
-        # points 3D in shape [N, 3]
-        C, H, W = rendered_image.shape
-
-        x_pix = means2D[:, 0].clamp(0, W-1)
-        y_pix = means2D[:, 1].clamp(0, H-1)
-
-        points_world = pc.get_xyz
-
-        custom_screenspace_points = torch.stack([x_pix, y_pix, points_world[:,2]], dim=1)  # [N,3] !!!OCCHIO LA PROFONDITÀ È GLOBALE! QUINDI NON È CORRETTA LOCALMENTE!!!
-        # ============================================ #
-
     # Apply exposure to rendered image (training only)
     if use_trained_exp:
         exposure = pc.get_exposure_from_name(viewpoint_camera.image_name)
@@ -181,74 +120,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     # They will be excluded from value updates used in the splitting criteria.
     rendered_image = rendered_image.clamp(0, 1)
 
-    if False: # USE_CUSTOM_MODEL
-        # ============================================ #
-        #### PRIMA PARTE: GENERARE TANGENTI AL GRADIENTE PER OGNI PIXEL ####   
-        # Assicuriamoci che l'immagine abbia dimensione [1,C,H,W]
-        img = rendered_image.unsqueeze(0).float()  # [1,3,H,W] se RGB
-
-        # Calcolo della luminanza
-        luminance = 0.2126 * img[:,0:1,...] + 0.7152 * img[:,1:2,...] + 0.0722 * img[:,2:3,...]  # [1,1,H,W]
-
-        # Kernel convoluzionali per derivata finita 8-neighbors più equilibrati su x e y
-        kernel_dx = torch.tensor([[-1,0,1],[-2,0,2],[-1,0,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
-        kernel_dy = torch.tensor([[-1,-2,-1],[0,0,0],[1,2,1]], dtype=torch.float32, device="cuda").view(1,1,3,3)
-
-        # Convolviamo ciascun canale separatamente
-        grad_x = F.conv2d(luminance, kernel_dx, padding=1)  # [1,1,H,W]
-        grad_y = F.conv2d(luminance, kernel_dy, padding=1)  # [1,1,H,W]
-
-        # Media ponderata sui canali senza annullare i segni
-        grad_x = torch.sign(grad_x) * grad_x.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
-        grad_y = torch.sign(grad_y) * grad_y.abs().mean(dim=1, keepdim=True)  # [1,1,H,W]
-
-        # Tangente ortogonale al gradiente (non ancora vero)
-        tangent = torch.cat([grad_x, grad_y], dim=1)  # [1,2,H,W]
-        tangent = tangent / (torch.norm(tangent, dim=1, keepdim=True) + 1e-8)  # normalizzazione
-
-        # [2,H,W] finale
-        tangent_map = tangent.squeeze(0) # [2, 204, 308]
-
-        #### SECONDA PARTE: PORTARE DA 2D LOCALE A 3D GLOBALE ####
-        # Convertiamo le componenti in NDC [-1,1]
-        dx = tangent_map[0] * 2 / (W - 1)
-        dy = tangent_map[1] * 2 / (H - 1)
-
-        # Costruisci il vettore tangente
-        tangent_clip = torch.stack([dx, dy, torch.zeros_like(dx)], dim=-1)  # [H,W,3]
-        tangent_clip = tangent_clip.reshape(-1, 3)#.T  # [H*W,3]
-
-        # Trasformiamo da view space a world space
-        tangent_world = torch.inverse(raster_settings.viewmatrix[:3, :3]) @ tangent_clip.T  # [H*W, 3]
-        tangent_world = tangent_world.T #[:3, :].T  # scartiamo w [N, 3]
-
-        #### TERZA PARTE: NORMALIZZAZIONE E ALPHA BLENDING DELLE TANGENTI VISIBILI ####
-        # Ottieni coordinate pixel delle gaussiane attive
-        x_pix = custom_screenspace_points[:, 0].long()
-        y_pix = custom_screenspace_points[:, 1].long()
-
-        # Porta tangent_world in formato [H, W, 3]
-        tangent_world_map = tangent_world.view(H, W, 3)
-
-        # Lookup: per ogni gaussiana prendi il vettore del suo pixel
-        tangent_new_all = tangent_world_map[y_pix, x_pix]  # [N, 3]
-
-        # Ottieni indici delle gaussiane attive
-        active_idx = (radii > 0).nonzero(as_tuple=True)[0]  # [N_attive]
-
-        # Estrai le tangenti solo per gli indici attivi
-        tangent_new_active = tangent_new_all[active_idx]  # [N_attive, 3]
-
-        # Alpha blending solo sulle gaussiane attive
-        updated_tangent = pc._tangent.clone()
-        alpha = 0.1  
-        updated_tangent[active_idx] = (1 - alpha) * pc._tangent[active_idx] + alpha * tangent_new_active
-        pc._tangent = updated_tangent.detach()
-        # ============================================ #
-    
     out = {
         "render": rendered_image,
-        "custom_viewspace_points": custom_screenspace_points if USE_CUSTOM_MODEL else None,
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,

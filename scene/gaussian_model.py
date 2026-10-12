@@ -58,12 +58,9 @@ class GaussianModel:
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
-        self._tangent = torch.empty(0) # pezzo mio per campo isofote
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
-        self.residual_accum = torch.empty(0) # accumulatore residuo CNN, analogo a xyz_gradient_accum
-        self.denom_cnn = torch.empty(0)
         self.optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
@@ -78,7 +75,6 @@ class GaussianModel:
             self._scaling,
             self._rotation,
             self._opacity,
-            self._tangent, # pezzo mio per campo isofote
             self.max_radii2D,
             self.xyz_gradient_accum,
             self.denom,
@@ -94,8 +90,7 @@ class GaussianModel:
         self._scaling, 
         self._rotation, 
         self._opacity,
-        self._tangent, # pezzo mio per campo isofote
-        self.max_radii2D, 
+        self.max_radii2D,
         xyz_gradient_accum, 
         denom,
         opt_dict, 
@@ -168,7 +163,6 @@ class GaussianModel:
         rots[:, 0] = 1
 
         opacities = self.inverse_opacity_activation(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
-        tangent = torch.zeros((fused_point_cloud.shape[0], 3), device="cuda") # pezzo mio per campo isofote
 
         self._xyz = nn.Parameter(fused_point_cloud.requires_grad_(True))
         self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
@@ -176,7 +170,6 @@ class GaussianModel:
         self._scaling = nn.Parameter(scales.requires_grad_(True))
         self._rotation = nn.Parameter(rots.requires_grad_(True))
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
-        self._tangent = nn.Parameter(tangent.requires_grad_(True)) # pezzo mio per campo isofote
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
         self.exposure_mapping = {cam_info.image_name: idx for idx, cam_info in enumerate(cam_infos)}
         self.pretrained_exposures = None
@@ -187,8 +180,6 @@ class GaussianModel:
         self.percent_dense = training_args.percent_dense
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.residual_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom_cnn = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
 
         l = [
             {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
@@ -196,8 +187,7 @@ class GaussianModel:
             {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
             {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
             {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
-            {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"},
-            {'params': [self._tangent], 'lr': training_args.tangent_lr, "name": "tangent"} # pezzo mio per campo isofote
+            {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"}
         ]
 
         if self.optimizer_type == "default":
@@ -367,13 +357,10 @@ class GaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
-        self._tangent = optimizable_tensors["tangent"] # pezzo mio per campo isofote 
 
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
 
         self.denom = self.denom[valid_points_mask]
-        self.residual_accum = self.residual_accum[valid_points_mask]
-        self.denom_cnn = self.denom_cnn[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
         self.tmp_radii = self.tmp_radii[valid_points_mask]
 
@@ -399,14 +386,13 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tangent, new_tmp_radii):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
         "opacity": new_opacities,
         "scaling" : new_scaling,
-        "rotation" : new_rotation,
-        "tangent": new_tangent # pezzo mio per campo isofote 
+        "rotation" : new_rotation
         }
 
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
@@ -416,35 +402,18 @@ class GaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
-        self._tangent = optimizable_tensors["tangent"] # pezzo mio per campo isofote 
 
         self.tmp_radii = torch.cat((self.tmp_radii, new_tmp_radii))
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.residual_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom_cnn = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-    def densify_and_split(self, grads, grad_threshold, scene_extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL, N=2):
+    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
         padded_grad[:grads.shape[0]] = grads.squeeze()
-        if USE_CUSTOM_MODEL:
-            # colonna 3 = verdetto del voto di maggioranza 2-su-3 (grad, deficit, footprint),
-            # calcolato in train.py. Niente AND qui: il gradiente ha gia' votato.
-            selected_pts_mask = gaussians_residual[:, 3] >= grad_threshold
-            #selected_pts_mask = (padded_grad >= grad_threshold) & (gaussians_residual[:, 3] >= grad_threshold)
-        else:
-            selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
-        # per selezionare in maniera probabilistica rispetto al gradiente
-        #if USE_CUSTOM_MODEL:
-        #    # residuo della cnn
-        #    residuals_norm = gaussians_residual[:, 3]
-        #    rand_vals = torch.rand_like(residuals_norm)
-        #    prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals 
-        #    selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
-            
+        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
 
         stds = self.get_scaling[selected_pts_mask].repeat(N,1)
@@ -457,71 +426,39 @@ class GaussianModel:
         new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
         new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
-        new_tangent = self._tangent[selected_pts_mask].repeat(N, 1) # pezzo mio per campo isofote 
         new_tmp_radii = self.tmp_radii[selected_pts_mask].repeat(N)
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tangent, new_tmp_radii)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
 
-    def densify_and_clone(self, grads, grad_threshold, scene_extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL):
+    def densify_and_clone(self, grads, grad_threshold, scene_extent):
         # Extract points that satisfy the gradient condition
-        if USE_CUSTOM_MODEL:
-            # colonna 3 = verdetto del voto di maggioranza 2-su-3 (grad, deficit, footprint),
-            # calcolato in train.py. Niente AND qui: il gradiente ha gia' votato.
-            selected_pts_mask = gaussians_residual[:, 3] >= grad_threshold
-            #selected_pts_mask = (torch.norm(grads, dim=-1) >= grad_threshold) & (gaussians_residual[:, 3] >= grad_threshold)
-        else:
-            selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
-        # per selezionare in maniera probabilistica rispetto al gradiente
-        #if USE_CUSTOM_MODEL: 
-        #    # residuo della cnn
-        #    residuals_norm = gaussians_residual[:, 3]
-        #    rand_vals = torch.rand_like(residuals_norm)
-        #    prob_mask = (residuals_norm + (1 - residual_threshold)) > rand_vals
-        #    selected_pts_mask = torch.logical_and(selected_pts_mask, prob_mask)
-
+        selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask, torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
-    
+
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
         new_features_rest = self._features_rest[selected_pts_mask]
         new_opacities = self._opacity[selected_pts_mask]
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
-        new_tangent = self._tangent[selected_pts_mask] # pezzo mio per campo isofote 
 
         new_tmp_radii = self.tmp_radii[selected_pts_mask]
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tangent, new_tmp_radii)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL):
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
         self.tmp_radii = radii
-        self.densify_and_clone(grads, max_grad, extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
-        
-        if  USE_CUSTOM_MODEL:
-            # riallineare i tensori dopo la clone
-            n_gauss = self.get_xyz.shape[0]
-            n_res = gaussians_residual.shape[0]
-            if n_res > n_gauss:
-                gaussians_residual = gaussians_residual[:n_gauss]
-            elif n_res < n_gauss:
-                pad = torch.zeros(
-                    (n_gauss - n_res, gaussians_residual.shape[1]),
-                    device=gaussians_residual.device,
-                    dtype=gaussians_residual.dtype
-                )
-                gaussians_residual = torch.cat([gaussians_residual, pad], dim=0)
-        
-        self.densify_and_split(grads, max_grad, extent, gaussians_residual, residual_threshold, USE_CUSTOM_MODEL)
+        self.densify_and_clone(grads, max_grad, extent)
+        self.densify_and_split(grads, max_grad, extent)
 
         self.base_prune_mask(min_opacity, extent, max_screen_size)
 
-        tmp_radii = self.tmp_radii
         self.tmp_radii = None
 
         torch.cuda.empty_cache()
@@ -534,19 +471,6 @@ class GaussianModel:
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
         self.prune_points(prune_mask)
 
-    def add_densification_stats(self, viewspace_point_tensor, update_filter, patch_size=(1.0, 1.0)):
-        # per gestire patch
-        su, sv = patch_size
-        grad2d = viewspace_point_tensor.grad[update_filter, :2]
-        scale = torch.tensor([su, sv], device=grad2d.device, dtype=grad2d.dtype)
-        self.xyz_gradient_accum[update_filter] += torch.norm(grad2d * scale, dim=-1, keepdim=True)
-        
-        #self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
+    def add_densification_stats(self, viewspace_point_tensor, update_filter):
+        self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
-
-    def add_densification_cnn_stats(self, residual_per_gaussian, update_filter):
-        # accumula il residuo CNN per-gaussiana (stessa logica di add_densification_stats):
-        # media multi-vista al momento della densify = residual_accum / denom_cnn
-        mask = update_filter.view(-1)
-        self.residual_accum[mask] += residual_per_gaussian.view(-1)[mask].view(-1, 1)
-        self.denom_cnn[mask] += 1
