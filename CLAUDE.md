@@ -43,6 +43,10 @@ corso, non tutta la cartella.
 - [knowledge/experiments-render-grad-to-gaussians.md](knowledge/experiments-render-grad-to-gaussians.md) —
   gradiente SR (CNN) che risale alle gaussiane (no detach, peso+warmup); a iso-conteggio non batte
   il gradiente puro, effetto solo via densify → RULED OUT (2026-08-12)
+- [knowledge/experiments-optionA-detach-vs-nodetach.md](knowledge/experiments-optionA-detach-vs-nodetach.md) —
+  campagna completa 9 scene detach vs no-detach (loss unica end-to-end): la scelta dipende dalla
+  scena, regola "#gaussiane ≷ ~2M" (geometria buona → no-detach, difficile → detach); separa 9/9
+  (2026-10-13)
 
 ### Architettura del codice
 - [knowledge/architecture-train.md](knowledge/architecture-train.md) — `train.py`: switch

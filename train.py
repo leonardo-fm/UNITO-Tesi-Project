@@ -20,6 +20,7 @@ from utils.general_utils import safe_state, get_expon_lr_func
 import uuid
 from tqdm import tqdm
 from utils.image_utils import psnr
+import time
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 from PIL import Image
@@ -80,7 +81,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     ################## METODO: TRAINING A BASSA RISOLUZIONE + UPSCALER ###################
     USE_CUSTOM_MODEL = True # True: render a bassa risoluzione + upscaler; False: 3DGS standard
-    scale_factor = 2 if USE_CUSTOM_MODEL else 1 # fattore di riduzione della risoluzione di render
+    scale_factor = dataset.scale_factor if USE_CUSTOM_MODEL else 1 # fattore di riduzione della risoluzione di render (da --scale_factor)
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
 
     # python train.py -s data/bicycle/images_8 --eval --opacity_reset_interval 31000
@@ -164,53 +165,75 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # supervisione a bassa risoluzione: GT full-res ridotta alla risoluzione di render
             lr_target = downscale(gt_image, image.shape[-2:])
 
-        Ll1 = l1_loss(lr_image, lr_target)
-
-        if FUSED_SSIM_AVAILABLE:
-            ssim_value = fused_ssim(lr_image.unsqueeze(0), lr_target.unsqueeze(0))
-        else:
-            ssim_value = ssim(lr_image, lr_target)
-
-        # Loss function
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
-   
-        # Depth regularization
-        Ll1depth_pure = 0.0
-        if depth_l1_weight(iteration) > 0 and viewpoint_cam.depth_reliable:
-            invDepth = render_pkg["depth"]
-            mono_invdepth = viewpoint_cam.invdepthmap.cuda()
-            depth_mask = viewpoint_cam.depth_mask.cuda()
-
-            Ll1depth_pure = torch.abs((invDepth - mono_invdepth) * depth_mask).mean()
-            Ll1depth = depth_l1_weight(iteration) * Ll1depth_pure 
-            loss += Ll1depth
-            Ll1depth = Ll1depth.item()
-        else:
-            Ll1depth = 0
-
-        loss.backward()
-        ##############
-
-        image_su = None
-
-        #### UPSCALER (ottimizzatore separato, su render DETACHED) ####
-        if USE_CUSTOM_MODEL:
-            # render detached: il gradiente dell'upscaler non risale alle gaussiane,
-            # che sono addestrate solo dalla loss L1+D-SSIM a bassa risoluzione.
-            render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
-            upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, current_scale_factor, original_size, model, iteration)
+        if opt.single_loss_no_detach and USE_CUSTOM_MODEL:
+            # ===== OPZIONE A: loss UNICA end-to-end, NO detach, nessuna loss low-res =====
+            # Il gradiente della loss full-res risale all'upscaler E alle gaussiane.
+            upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, current_scale_factor, original_size, model, iteration)
             image_su = upscale_result["image"]
-
-            # Loss dell'upscaler: MSE sul full-res (tesi eq. 5.3)
-            loss_sr = F.mse_loss(image_su, gt_image)
-
+            if opt.sr_loss == "l1":
+                loss = l1_loss(image_su, gt_image)
+            elif opt.sr_loss == "dssim":
+                l1_su = l1_loss(image_su, gt_image)
+                if FUSED_SSIM_AVAILABLE:
+                    ssim_su = fused_ssim(image_su.unsqueeze(0), gt_image.unsqueeze(0))
+                else:
+                    ssim_su = ssim(image_su, gt_image)
+                loss = (1.0 - opt.lambda_dssim) * l1_su + opt.lambda_dssim * (1.0 - ssim_su)
+            else:  # "l2" (MSE)
+                loss = F.mse_loss(image_su, gt_image)
+            Ll1depth = 0
             optimizer_upscale.zero_grad()
-            loss_sr.backward()
-            optimizer_upscale.step()
-
-            ema_loss_for_log_cnn = 0.4 * loss_sr.item() + 0.6 * ema_loss_for_log_cnn
+            loss.backward()               # grad su gaussiane E upscaler
+            optimizer_upscale.step()      # step upscaler; le gaussiane steppano nel blocco finale
+            ema_loss_for_log_cnn = 0.4 * loss.item() + 0.6 * ema_loss_for_log_cnn
             ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
-        ######################
+        else:
+            # ===== BASELINE (verificato): due loss, upscaler su render DETACHED =====
+            Ll1 = l1_loss(lr_image, lr_target)
+            if FUSED_SSIM_AVAILABLE:
+                ssim_value = fused_ssim(lr_image.unsqueeze(0), lr_target.unsqueeze(0))
+            else:
+                ssim_value = ssim(lr_image, lr_target)
+            loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+
+            # Depth regularization
+            Ll1depth_pure = 0.0
+            if depth_l1_weight(iteration) > 0 and viewpoint_cam.depth_reliable:
+                invDepth = render_pkg["depth"]
+                mono_invdepth = viewpoint_cam.invdepthmap.cuda()
+                depth_mask = viewpoint_cam.depth_mask.cuda()
+                Ll1depth_pure = torch.abs((invDepth - mono_invdepth) * depth_mask).mean()
+                Ll1depth = depth_l1_weight(iteration) * Ll1depth_pure
+                loss += Ll1depth
+                Ll1depth = Ll1depth.item()
+            else:
+                Ll1depth = 0
+
+            loss.backward()
+
+            image_su = None
+            #### UPSCALER (ottimizzatore separato, su render DETACHED) ####
+            if USE_CUSTOM_MODEL:
+                render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
+                upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, current_scale_factor, original_size, model, iteration)
+                image_su = upscale_result["image"]
+                # loss dell'upscaler governata da --sr_loss (default l2=MSE, tesi eq. 5.3)
+                if opt.sr_loss == "l1":
+                    loss_sr = l1_loss(image_su, gt_image)
+                elif opt.sr_loss == "dssim":
+                    l1_su = l1_loss(image_su, gt_image)
+                    if FUSED_SSIM_AVAILABLE:
+                        ssim_su = fused_ssim(image_su.unsqueeze(0), gt_image.unsqueeze(0))
+                    else:
+                        ssim_su = ssim(image_su, gt_image)
+                    loss_sr = (1.0 - opt.lambda_dssim) * l1_su + opt.lambda_dssim * (1.0 - ssim_su)
+                else:  # "l2" (MSE)
+                    loss_sr = F.mse_loss(image_su, gt_image)
+                optimizer_upscale.zero_grad()
+                loss_sr.backward()
+                optimizer_upscale.step()
+                ema_loss_for_log_cnn = 0.4 * loss_sr.item() + 0.6 * ema_loss_for_log_cnn
+                ema_psnr_for_log_cnn = 10 * torch.log10(1**2 / F.mse_loss(image_su, gt_image))
 
         iter_end.record()
 
@@ -436,34 +459,25 @@ def save_depth(depth, postfix=""):
     img.save(f"output_saved/depth{postfix}.png")
 
 ### METRICHE ###
-from skimage.metrics import structural_similarity as ssim_fn
-import lpips
+from lpipsPyTorch.modules.lpips import LPIPS as _LPIPS
 
-lpips_fn = lpips.LPIPS(net='vgg').cuda().eval()
+# LPIPS allineata a 3dgs-original / tesi: stessa rete del resto del progetto
+# (lpipsPyTorch VGG), con ingressi riportati in [-1,1] tramite *2-1.
+lpips_net = _LPIPS(net_type='vgg').cuda().eval()
 
 def compute_metrics(image, gt):
-    # image, gt: [3, H, W] in [0,1]
-    # Il render grezzo del rasterizzatore puo' uscire da [0,1] (cielo, alte luci):
-    # senza clamp lo sforo entra nell'MSE al quadrato e affossa il PSNR.
+    # image, gt: [3, H, W] in [0,1]. Clamp: il render grezzo puo' sforare [0,1].
+    # Metriche identiche a 3dgs-original: PSNR e SSIM dalle funzioni 3DGS ufficiali
+    # (utils.image_utils.psnr, utils.loss_utils.ssim con finestra gaussiana 11),
+    # LPIPS con lpipsPyTorch VGG e ingressi *2-1.
     image = image.clamp(0.0, 1.0)
     gt = gt.clamp(0.0, 1.0)
 
-    mse = torch.mean((image - gt) ** 2)
-    psnr = -10.0 * torch.log10(mse)
+    psnr_val = psnr(image, gt).mean()
+    ssim_val = ssim(image, gt)
+    lpips_val = lpips_net(image.unsqueeze(0) * 2 - 1, gt.unsqueeze(0) * 2 - 1)
 
-    # conversione per skimage: [H, W, C] e CPU numpy
-    image_np = image.detach().cpu().permute(1, 2, 0).numpy()
-    gt_np = gt.detach().cpu().permute(1, 2, 0).numpy()
-
-    # Finestra gaussiana 11x11 sigma=1.5: e' la convenzione usata in 3DGS/NeRF,
-    # i default di skimage (finestra uniforme 7x7) danno numeri non confrontabili.
-    ssim_val = ssim_fn(image_np, gt_np, data_range=1.0, channel_axis=2,
-                       gaussian_weights=True, sigma=1.5, use_sample_covariance=False)
-
-    # lpips.LPIPS si aspetta input in [-1,1]: con immagini in [0,1] serve normalize=True.
-    lpips_val = lpips_fn(image.unsqueeze(0), gt.unsqueeze(0), normalize=True).item()
-
-    return psnr.item(), ssim_val.item(), lpips_val
+    return psnr_val.item(), ssim_val.item(), lpips_val.item()
 
 def affine_corrected_psnr(image, gt):
     # Diagnostico (roadmap punto 3): fit affine per-canale render->GT ai minimi quadrati
@@ -511,9 +525,29 @@ def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MOD
         ssim_list.append(ssim)
         lpips_list.append(lpips_val)
 
+    # FPS: solo forward (render LR + upscale full-res), warm-up 3 + 100 render ripetuti
+    # sulle viste di prova, cronometrando il solo forward pass (tesi sez. 6.4 / 3dgs-original).
+    fps = 0.0
+    n_cams = len(test_cameras)
+    if n_cams > 0:
+        with torch.no_grad():
+            def _gen_frame(cam):
+                rp = render_func(cam, scene.gaussians, pipe, background, scale_factor=scale_factor)
+                if USE_CUSTOM_MODEL:
+                    return upscale_function(rp, scene.gaussians, cam, scale_factor, original_size, model, None)["image"]
+                return rp["render"]
+            for i in range(3):
+                _gen_frame(test_cameras[i % n_cams])
+            torch.cuda.synchronize()
+            _t0 = time.perf_counter()
+            for i in range(100):
+                _gen_frame(test_cameras[i % n_cams])
+            torch.cuda.synchronize()
+            fps = 100.0 / (time.perf_counter() - _t0)
+
+    time_str = tqdm.format_interval(elapsed) if elapsed is not None else "n/a"
     print("---- Evaluation Results ----")
-    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}\nNG: {scene.gaussians.get_xyz.shape[0]}\nTime: {tqdm.format_interval(elapsed)}")
-    #print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nPSNR_affine: {sum(psnr_aff_list)/len(psnr_aff_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}\nNG: {scene.gaussians.get_xyz.shape[0]}\nTime: {tqdm.format_interval(elapsed)}")
+    print(f"PSNR: {sum(psnr_list)/len(psnr_list):.4f}\nSSIM: {sum(ssim_list)/len(ssim_list):.4f}\nLPIPS: {sum(lpips_list)/len(lpips_list):.4f}\nNG: {scene.gaussians.get_xyz.shape[0]}\nTime: {time_str}\nFPS: {fps:.2f}")
 
 def evaluate_dataset_on_gt(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size):
     psnr_list = []

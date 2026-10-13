@@ -56,6 +56,7 @@ class ModelParams(ParamGroup):
         self.train_test_exp = False
         self.data_device = "cuda"
         self.eval = False
+        self.scale_factor = 2  # fattore di riduzione risoluzione di render (x2=2 con images_4, x4=4 con images_2)
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -97,6 +98,11 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
+        # Opzione A (esperimenti): loss unica end-to-end, upscaler NON detached →
+        # il gradiente della loss full-res risale anche alle gaussiane. sr_loss sceglie
+        # la loss full-res: "dssim" (forma 3DGS L1+D-SSIM), "l1", "l2" (MSE).
+        self.single_loss_no_detach = False
+        self.sr_loss = "l2"
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
