@@ -85,15 +85,34 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     original_size = viewpoint_stack[0].original_image.shape[-2:] # (H, W)
 
     # python train.py -s data/bicycle/images_8 --eval --opacity_reset_interval 31000
-    # Modello principale della tesi: la CNN (cnn_model_v3).
-    model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor,
-                final_size=original_size, scene_extent=scene.cameras_extent).cuda()
+    # Metodo di upscaling: "cnn" (modello appreso, default) oppure baseline ANALITICA PURA
+    # ("bicubic"/"nearest"/"lanczos"): niente CNN, le gaussiane si allenano solo a bassa
+    # risoluzione (loss low-res) e il render viene portato a full-res col metodo analitico
+    # scelto in valutazione. USE_CNN spegne tutti i blocchi dell'upscaler appreso.
+    ANALYTIC_FNS = {"bicubic": upscale_bicubical, "nearest": upscale_nearest, "lanczos": upscale_lanczos}
+    ANALYTIC_UPSCALE = dataset.upscale != "cnn"
+    if ANALYTIC_UPSCALE and dataset.upscale not in ANALYTIC_FNS:
+        raise ValueError(f"--upscale sconosciuto: {dataset.upscale!r} (usa: cnn|bicubic|nearest|lanczos)")
+    analytic_fn = ANALYTIC_FNS.get(dataset.upscale)
+    USE_CNN = USE_CUSTOM_MODEL and not ANALYTIC_UPSCALE
+
+    # Modello principale della tesi: la CNN (cnn_model_v3). Creato solo in modalità "cnn".
+    # Base dell'upscaler: dataset.base ("bicubic" default, "srcnn" = SRCNN frozen, TODO 1A).
+    model = None
+    optimizer_upscale = None
+    if USE_CNN:
+        srcnn_weights = None
+        if dataset.base == "srcnn":
+            srcnn_weights = dataset.srcnn_weights or f"cnn_models/weights/srcnn_x{scale_factor}.pth"
+        model = cnn_model.GaussianImplicitUpscaler(hidden_dim=64, upscale_factor=scale_factor,
+                    final_size=original_size,
+                    base=dataset.base, srcnn_weights=srcnn_weights).cuda()
+        optimizer_upscale = torch.optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4)
     RESOLUTION_RANGE=[scale_factor, scale_factor]
     RESOLUTION_MIN, RESOLUTION_MAX = min(RESOLUTION_RANGE), max(RESOLUTION_RANGE)
-    RESOLUTION_VARIABLE = USE_CUSTOM_MODEL and RESOLUTION_MIN != RESOLUTION_MAX
+    RESOLUTION_VARIABLE = USE_CNN and RESOLUTION_MIN != RESOLUTION_MAX
     RESOLUTION_START = 15000
-    optimizer_upscale = torch.optim.Adam(model.parameters(), lr=1e-4)
-    print(f"[PARAMETRI]\n|scale_factor={scale_factor}")
+    print(f"[PARAMETRI]\n|scale_factor={scale_factor}|base={dataset.base}|upscale={dataset.upscale}")
     ###############################################
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -165,7 +184,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # supervisione a bassa risoluzione: GT full-res ridotta alla risoluzione di render
             lr_target = downscale(gt_image, image.shape[-2:])
 
-        if opt.single_loss_no_detach and USE_CUSTOM_MODEL:
+        if opt.single_loss_no_detach and USE_CNN:
             # ===== OPZIONE A: loss UNICA end-to-end, NO detach, nessuna loss low-res =====
             # Il gradiente della loss full-res risale all'upscaler E alle gaussiane.
             upscale_result = upscale_function(render_pkg, gaussians, viewpoint_cam, current_scale_factor, original_size, model, iteration)
@@ -213,7 +232,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             image_su = None
             #### UPSCALER (ottimizzatore separato, su render DETACHED) ####
-            if USE_CUSTOM_MODEL:
+            if USE_CNN:
                 render_pkg_detached = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in render_pkg.items()}
                 upscale_result = upscale_function(render_pkg_detached, gaussians, viewpoint_cam, current_scale_factor, original_size, model, iteration)
                 image_su = upscale_result["image"]
@@ -244,7 +263,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             ema_psnr_for_log = 10 * torch.log10(1**2 / F.mse_loss(lr_image, lr_target))
 
             if iteration % 10 == 0:
-                if USE_CUSTOM_MODEL:
+                if USE_CNN:
                     postfix_dict = {
                         "L": f"{ema_loss_for_log:.3f}",
                         "L_C": f"{ema_loss_for_log_cnn:.3f}",
@@ -271,7 +290,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 gt_image = viewpoint_cam.original_image.cuda()
                 save_image(gt_image, "_gt")
 
-                if USE_CUSTOM_MODEL:
+                if USE_CNN:
                     sr_image = image_su
                     save_image(sr_image)
                     save_depth(depth_map)
@@ -280,7 +299,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     save_depth(render_pkg["depth"])
 
                 print("\n#====# Training arrived at {} iterations #====#".format(iteration))
-                evaluate_dataset(scene, render, pipe, bg, model, USE_CUSTOM_MODEL, scale_factor, original_size, elapsed=progress_bar.format_dict['elapsed'])
+                evaluate_dataset(scene, render, pipe, bg, model, USE_CNN, scale_factor, original_size, elapsed=progress_bar.format_dict['elapsed'], analytic_fn=analytic_fn)
 
             # Densification
             if iteration < opt.densify_until_iter:
@@ -357,6 +376,48 @@ def upscale_bicubical(image, original_size, ignore=False):
     
     # Rimuoviamo la dimensione batch e torniamo a [C, H, W]
     return upscaled.squeeze(0).clamp(0, 1) # clamp per evitare artefatti fuori range [0,1]
+
+def upscale_nearest(image, original_size, ignore=False):
+    if ignore:
+        return image
+
+    # F.interpolate richiede un batch [B, C, H, W]
+    if len(image.shape) == 3:
+        image = image.unsqueeze(0)
+
+    # mode='nearest': nessuna interpolazione, ripete il pixel piu' vicino.
+    # Baseline non-appresa piu' povera (blocchettosa) -> riferimento inferiore in
+    # tabella. 'nearest' non accetta align_corners. GPU-native come la bicubica.
+    upscaled = F.interpolate(image, size=original_size, mode='nearest')
+
+    # Rimuoviamo la dimensione batch e torniamo a [C, H, W]
+    return upscaled.squeeze(0).clamp(0, 1) # clamp per coerenza con le altre basi
+
+def upscale_lanczos(image, original_size, ignore=False):
+    if ignore:
+        return image
+
+    # Lanczos (sinc finestrato, a=3) NON e' supportato da F.interpolate (modi:
+    # nearest/linear/bilinear/bicubic/area...) ne' dal backend tensor di
+    # torchvision (InterpolationMode.LANCZOS e' solo-PIL). Il riferimento corretto
+    # e' PIL.Image.LANCZOS, quindi round-trip tensor->PIL->tensor. E' solo-CPU e
+    # piu' lento, ma e' una baseline non-appresa (nessun gradiente, nessun kernel
+    # da addestrare). Assume il render RGB (3 canali), come la base dell'upscaler.
+    if len(image.shape) == 3:
+        image = image.unsqueeze(0)
+
+    device, dtype = image.device, image.dtype
+    H, W = original_size  # F.interpolate usa (H, W); PIL.resize vuole (W, H)
+    out = []
+    for img in image:  # [C, h, w]
+        arr = (img.clamp(0, 1) * 255).round().byte().permute(1, 2, 0).cpu().numpy()  # HWC uint8
+        pil = Image.fromarray(arr).resize((W, H), resample=Image.Resampling.LANCZOS)
+        t = torch.from_numpy(np.array(pil)).permute(2, 0, 1).to(device=device, dtype=dtype) / 255.0
+        out.append(t)
+    upscaled = torch.stack(out, dim=0)
+
+    # Rimuoviamo la dimensione batch e torniamo a [C, H, W]
+    return upscaled.squeeze(0).clamp(0, 1) # clamp per coerenza con le altre basi
 
 def downscale(image, original_size):
     # F.interpolate richiede un batch [B, C, H, W]
@@ -498,7 +559,7 @@ def affine_corrected_psnr(image, gt):
     return (-10.0 * torch.log10(mse)).item()
 
 # usare questo per farlo fuznionare: python train.py -s data/bicycle/images_8 --eval
-def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size, elapsed=None):
+def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MODEL, scale_factor, original_size, elapsed=None, analytic_fn=None):
     psnr_list = []
     psnr_aff_list = []
     ssim_list = []
@@ -517,6 +578,9 @@ def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MOD
         if USE_CUSTOM_MODEL:
             upscale_result = upscale_function(render_pkg, scene.gaussians, cam, scale_factor, original_size, model, None)
             image = upscale_result["image"]
+        elif analytic_fn is not None:
+            # baseline analitica pura: upscaling del render low-res, nessuna CNN
+            image = analytic_fn(image, original_size)
 
         psnr, ssim, lpips_val = compute_metrics(image, gt_image)
 
@@ -535,6 +599,8 @@ def evaluate_dataset(scene, render_func, pipe, background, model, USE_CUSTOM_MOD
                 rp = render_func(cam, scene.gaussians, pipe, background, scale_factor=scale_factor)
                 if USE_CUSTOM_MODEL:
                     return upscale_function(rp, scene.gaussians, cam, scale_factor, original_size, model, None)["image"]
+                if analytic_fn is not None:
+                    return analytic_fn(rp["render"], original_size)
                 return rp["render"]
             for i in range(3):
                 _gen_frame(test_cameras[i % n_cams])

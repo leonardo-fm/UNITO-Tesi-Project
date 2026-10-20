@@ -47,6 +47,10 @@ corso, non tutta la cartella.
   campagna completa 9 scene detach vs no-detach (loss unica end-to-end): la scelta dipende dalla
   scena, regola "#gaussiane ≷ ~2M" (geometria buona → no-detach, difficile → detach); separa 9/9
   (2026-10-13)
+- [knowledge/experiments-baseline-analytic.md](knowledge/experiments-baseline-analytic.md) —
+  baseline analitiche pure nearest + Lanczos, 9 scene × x2/x4 (36 run): Lanczos batte nearest ovunque
+  (max +1.8 dB, salto grosso su LPIPS), Lanczos ≈ bicubica; gerarchia nearest < bicubica ≈ Lanczos <
+  CNN < nativo (2026-10-14)
 
 ### Architettura del codice
 - [knowledge/architecture-train.md](knowledge/architecture-train.md) — `train.py`: switch

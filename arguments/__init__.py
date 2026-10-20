@@ -57,6 +57,9 @@ class ModelParams(ParamGroup):
         self.data_device = "cuda"
         self.eval = False
         self.scale_factor = 2  # fattore di riduzione risoluzione di render (x2=2 con images_4, x4=4 con images_2)
+        self.base = "bicubic"  # base dell'upscaler: "bicubic" (default verificato) o "srcnn" (SRCNN frozen al posto della bicubica)
+        self.srcnn_weights = ""  # path pesi SRCNN (se vuoto e base=srcnn: cnn_models/weights/srcnn_x{scale}.pth)
+        self.upscale = "cnn"  # metodo di upscaling: "cnn" (modello appreso, default) oppure baseline analitica pura SENZA CNN: "bicubic" | "nearest" | "lanczos"
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):

@@ -21,7 +21,7 @@ risoluzione (da cui il modello di costo in
 | `cnn_model_v1_GFF.py` | **+GFF** — Global Feature Fusion (concat di tutti i ResBlock → conv 1x1) |
 | `cnn_model_PE_DIL_GFF.py` | tutti e tre |
 | `cnn_model_v2.py` | PE + DIL, no GFF. La variante di riferimento |
-| `cnn_model_v3.py` | come v2 ma **PE su coordinate 3D mondo** (unproiezione della depth) invece che su pixel 2D. Mai valutato nel path CNN (fallback), ma lo stesso meccanismo è stato testato sul ramo LIIF — vedi `LIIF_model_v2_VE` sotto e [experiments-pe-ve-liif](experiments-pe-ve-liif.md): RULED OUT |
+| `cnn_model_v3.py` | **modello principale della tesi, importato in `train.py`.** 11 canali (rgb+edges+err+grid 2D), 2 ResBlock con dilatazioni (1, 2), residuo su base bicubica *oppure SRCNN frozen* (flag `base`, TODO 1A). Il ramo PE 3D + validità è stato **rimosso** (2026-10-17): nella pipeline non si passano depth/camera, quindi era sempre azzerato e inutile; lo stesso meccanismo PE/VE è comunque RULED OUT sul ramo LIIF — vedi `LIIF_model_v2_VE` sotto e [experiments-pe-ve-liif](experiments-pe-ve-liif.md). Di fatto ora ≡ `cnn_model_v1_DIL` + opzione base SRCNN |
 | `cnn_model_claude.py` | variante pesante (RDB + channel attention + GFF, upscale x4 vero). Troppo pesante per la pipeline: **non usata** |
 | `cnn_model_full.py` | l'eccezione: end-to-end non residuale, niente side-channel né skip bicubico |
 
